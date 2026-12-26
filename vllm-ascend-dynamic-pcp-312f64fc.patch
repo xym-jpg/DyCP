@@ -1,0 +1,2297 @@
+diff --git a/docs/source/user_guide/configuration/additional_config.md b/docs/source/user_guide/configuration/additional_config.md
+index 89f176b5ae7fdcac40c9eebcb0095ea45daa3b89..9fbfd779ad7d9b084e91f0ba75de96cfa8fc795e 100644
+--- a/docs/source/user_guide/configuration/additional_config.md
++++ b/docs/source/user_guide/configuration/additional_config.md
+@@ -35,6 +35,7 @@ The following table lists additional configuration options available in vLLM Asc
+ 
+ | Name                                | Type | Default | Description                                                                                               |
+ |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
++| `dynamic_cp` | dict | `{}` (disabled) | Experimental MRV2 sparse prefill layouts. See [Dynamic PCP for sparse prefill](#dynamic-pcp-for-sparse-prefill). |
+ | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
+ | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
+ | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
+@@ -494,6 +495,98 @@ An example of additional configuration is as follows:
+ }
+ ```
+ 
++### Dynamic PCP for sparse prefill
++
++Set `dynamic_cp` in `--additional-config` to experiment with query placement in the MRV2 runner.
++Use an existing, working single-node Ascend 950 SFA deployment, with PCP 8, DP/TP/PP/DCP 1,
++eager execution and the same expert-parallel settings as the baseline. For example, add
++the following option to the baseline command, merging with any existing additional configuration.
++
++```bash
++--additional-config '{"dynamic_cp":{"mode":"shadow","sample_every_steps":1}}'
++```
++
++The scheduler still allocates one global token budget. Every eligible step uses one layout.
++Native PCP assigns mirrored query chunks to each rank. Rotation moves each request's chunk pairs
++to different physical ranks. Request sharding (RS) assigns the entire scheduled query of each
++request to one rank for this step. All three paths keep the existing synchronization of main KV,
++Indexer keys and scales, O projection, MoE routing, and restoration before sampling.
++
++| Key | Type | Default | Values and effect |
++| --- | --- | --- | --- |
++| `mode` | string | `off` | `off` disables planning. `shadow` observes candidates while executing native PCP. `force_native`, `force_rotate` and `force_rs` are experiment controls. `auto` uses a calibrated comparison. |
++| `pcp_layout` | string | `native` | `native` or `rotate` as the baseline against RS in shadow and auto. A rotated baseline needs its own calibration. |
++| `rs_sync` | string | `existing` | Only `existing` is supported. All new KV is synchronized in the current forward. |
++| `policy` | string | `paired_delta` | Only `paired_delta` is supported. |
++| `profile_path` | string or null | `null` | Path to the same read-only JSON profile on all ranks. Loaded at KV initialization with no extra benchmark. |
++| `max_rank_rows` | positive integer or null | `null` | Optional tighter cap on the number of query rows per rank. |
++| `verify_plan` | bool | `false` | Check CPU group agreement for each plan and validate committed shapes across ranks. Intended for debugging. |
++| `sample_every_steps` | positive integer | `32` | Rank 0 logs one anonymized record per interval of eligible steps. |
++| `sample_device_time` | bool | `false` | Also record nonblocking rank-zero stream timings on sampled steps. |
++| `min_saving_ratio` | float | `0.03` | Minimum fraction of whole-step time saved, in [0, 1). Equality keeps the PCP baseline. |
++| `exploration_rate` | float | `0.0` | Only zero is supported. No random exploration is performed. |
++| `ema_alpha` | float | `0.05` | Weight in (0, 1] for smoothed host planning time and optional per-bucket, per-layout stream time. Neither timing selects a layout. |
++
++Use `mode=off` at restart to return to the original path. Mixed batches, decode, one-token rows,
++dummy/profile runs, unsupported backends, graph execution, speculative decoding, KV transfer,
++KVPP, cross-layer KV sharing, sparse KV offload and prompt embeddings retain native behavior.
++The underlying PCP deployment must already support its configuration.
++Force modes respect capacity limits. A rank cannot exceed the native
++peak, the local profile size or the available buffers. Empty RS ranks are disallowed. Rotation
++requires a smaller peak with no increase in peak segment count or estimated scan load.
++Check the logged `choice` and `reason` before labeling a benchmark.
++
++Keep the configuration identical on all workers. During initialization, participating ranks compare
++the runtime, configuration and profile digests on their existing CPU group. Any disagreement disables
++dynamic planning. With `verify_plan` enabled, they also check the plan before dispatch and validate
++the selected shape before partition. This adds host collectives, so disable it for timing runs.
++
++Each `dynamic_cp` sample describes the planned execution, including the previous layout, ordered
++query and history lengths, per-rank segments and padding, and the reason for the decision.
++In shadow mode, `choice` stays native. A covered, feasible pair also reports `would_choose`.
++The optional `dynamic_cp_timing` record measures the current stream from the end of planning
++through the return of the model runner. Match it by `runtime_key` and `step_id` within one run.
++It can include host gaps and excludes sampling after the forward. The runner polls completed
++events without waiting and may drop samples if four intervals are outstanding or the process exits.
++Use these timings to investigate drift. Calibration requires independent whole-step measurements.
++
++#### Calibrate automatic selection
++
++1. Collect `dynamic_cp` log records in shadow mode. Replay the same ordered `q` and `h` arrays
++   in an isolated instance. The exact-shape `bucket` also identifies the previous layout.
++   The `runtime_key` covers the actual SFA and Indexer paths, cache formats, device, software,
++   parallel settings, allocator version and capacities. Keep independent profiles for PR and DT.
++2. Measure the PCP baseline and RS in alternating order from independently restored equivalent
++   cache snapshots, with the same preceding layout. Include switching overhead in both timings.
++   Use integer microseconds for the entire step. Do not pair runs that fell back to another layout.
++   Shadow records contain CPU planning times and cannot provide the two measurements.
++3. Write one JSON object per pair in `pairs.jsonl`. Replace the illustrative values below with
++   measurements. Use the exact runtime and bucket strings from the log. The `native_us` field
++   measures the configured baseline, including when `pcp_layout` is `rotate`. Set the guard only
++   after a service replay confirms the P90 TTFT constraint for the intended workload.
++
++```json
++{"runtime_key":"<runtime_key>","pcp_layout":"native","bucket":"<bucket>","native_us":1000,"rs_us":930,"split":"train","p90_guard_passed":true}
++```
++
++Each bucket needs at least five `train` pairs and ten independent `validation` pairs.
++Any failed guard excludes the bucket. Run from the repository root with a new output filename.
++
++```bash
++python -I vllm_ascend/worker/v2/dynamic_cp/calibration.py pairs.jsonl profile.json
++```
++
++The tool reports validation losses and forgone gains for thresholds of 0%, 1% and 3%.
++Restart with `{"dynamic_cp":{"mode":"auto","profile_path":"/absolute/path/profile.json"}}`.
++RS must save more than the configured fraction of the baseline median after subtracting
++the held-out P90 absolute error from the paired median saving. Missing, incompatible or
++uncovered data falls back to native PCP. Rebuild the table on drift or software changes.
++
++Before deployment, compare the same arrival trace at fixed card count and cache state
++against native PCP, rotation and forced RS. Validate layer KV, Indexer K/scale, logits and
++sample ownership through both layout transitions. Report completed QPS and service P90 TTFT
++together with failures and timeouts. The offline replay measures step selection only.
++
+ ### KV pipeline parallelism (KVPP)
+ 
+ Set `enable_kvpp: true` in `--additional-config` to distribute persistent KV-cache layers across TP and PCP ranks within the same DP replica and PP stage. The group size is TP × PCP: TP4 + PCP2 uses eight ranks, and TP1 + PCP2 also enables KVPP. DP replicas and PP stages use separate groups.
+diff --git a/tests/ut/worker/test_dynamic_cp.py b/tests/ut/worker/test_dynamic_cp.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..bc7e21148687e8d2032fec7237c099f3b26568c0
+--- /dev/null
++++ b/tests/ut/worker/test_dynamic_cp.py
+@@ -0,0 +1,409 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Host tests for prefill gating, paired timings, and dispatch lifetime."""
++
++import json
++from dataclasses import replace
++from types import SimpleNamespace
++from unittest import TestCase
++from unittest.mock import Mock, patch
++
++import numpy as np
++
++from vllm_ascend.worker.v2.dynamic_cp.adapter import DynamicCP
++from vllm_ascend.worker.v2.dynamic_cp.calibration import Estimate, Profile
++from vllm_ascend.worker.v2.dynamic_cp.config import DynamicCPConfig
++from vllm_ascend.worker.v2.dynamic_cp.layout import build_plan
++from vllm_ascend.worker.v2.dynamic_cp.model_spec import _capacity, _runtime_key, _sfa_spec, unsupported_reason
++from vllm_ascend.worker.v2.dynamic_cp.policy import Capacity, bucket_key, decide
++from vllm_ascend.worker.v2.dynamic_cp.telemetry import StreamTimer
++from vllm_ascend.worker.v2.dynamic_cp.types import StepSnapshot
++
++
++def _step(n=32, q=18, h=1024):
++    return StepSnapshot(1, tuple(map(str, range(n))), (q,) * n, (h,) * n, 8)
++
++
++def _state():
++    step = _step()
++    return SimpleNamespace(
++        has_prefill=True,
++        req_ids=list(step.request_order),
++        idx_mapping_np=np.arange(len(step.q)),
++        num_tokens=sum(step.q),
++        prefill_len_np=np.add(step.q, step.h),
++        num_scheduled_tokens=np.array(step.q),
++        num_computed_prefill_tokens_np=np.array(step.h),
++        prefill_runs_as_decode_np=None,
++        num_draft_tokens_np=None,
++        is_prefilling_np=np.ones(len(step.q), dtype=bool),
++    )
++
++
++class TestDynamicCP(TestCase):
++    def setUp(self):
++        self.capacity = Capacity(1116, 64, 8192 * 8, 1116)
++        self.config = DynamicCPConfig(mode="force_rs")
++
++    def test_configuration_rejects_unsafe_input(self):
++        self.assertEqual(DynamicCPConfig().mode, "off")
++        for invalid in (
++            {"mode": "RS"},
++            {"rs_sync": "deferred"},
++            {"policy": "load_threshold"},
++            {"sample_every_steps": 0},
++            {"max_rank_rows": True},
++            {"max_rank_rows": -1},
++            {"min_saving_ratio": float("nan")},
++            {"min_saving_ratio": 1},
++            {"exploration_rate": 0.01},
++            {"profile_path": ""},
++            {"verify_plan": "false"},
++            {"sample_device_time": 1},
++            {"unknown_option": "shadow"},
++        ):
++            with self.subTest(invalid=invalid), self.assertRaises(ValueError):
++                DynamicCPConfig(**invalid)
++
++    def test_capacity_is_mandatory_even_for_forced_layouts(self):
++        for step, changes, reason in (
++            (_step(n=7), {}, "empty_rank"),
++            (_step(n=1, q=8192), {}, "empty_rank"),
++            (_step(), {"max_rows": 71}, "rank_rows"),
++            (_step(), {"max_segments": 3}, "block_table_rows"),
++            (_step(), {"max_gather_rows": 575}, "gather_rows"),
++            (_step(), {"max_global_rows": 575}, "global_rows"),
++            (_step(), {"max_segment_len": 17}, "segment_length"),
++            (_step(n=9, q=128), {}, "rank_rows"),
++        ):
++            with self.subTest(reason=reason, changes=changes):
++                result = decide(step, self.config, replace(self.capacity, **changes), 2048, None, "native")
++                self.assertEqual((result.plan.layout, result.reason), ("native", reason))
++        for limit in (71, 8192):
++            config = replace(self.config, max_rank_rows=limit)
++            result = decide(_step(), config, replace(self.capacity, max_rows=71), 2048, None, "native")
++            self.assertEqual(result.plan.layout, "native")
++        rotate = replace(self.config, mode="force_rotate")
++        self.assertEqual(decide(_step(q=192), rotate, self.capacity, 2048, None, "native").plan.layout, "native")
++
++    def test_net_saving_requires_coverage_and_strict_margin(self):
++        step = _step()
++        config = replace(self.config, mode="auto")
++        key = bucket_key(step, "native")
++        table = Profile("test", {key: Estimate(1000, 41, 10, 12)})
++        tie = Profile("test", {key: Estimate(1000, 40, 10, 12)})
++        for snapshot, previous, profile, expected in (
++            (step, "native", table, "rs"),
++            (step, "native", tie, "native"),
++            (step, "native", None, "native"),
++            (step, "rs", table, "native"),
++            (_step(h=1025), "native", table, "native"),
++        ):
++            with self.subTest(previous=previous, expected=expected):
++                result = decide(snapshot, config, self.capacity, 2048, profile, previous)
++                self.assertEqual(result.plan.layout, expected)
++        config = replace(config, pcp_layout="rotate")
++        self.assertEqual(decide(step, config, self.capacity, 2048, tie, "native").plan.layout, "rotate")
++        self.assertEqual(decide(step, config, self.capacity, 2048, None, "native").plan.layout, "native")
++
++    def test_auto_uses_previous_layout_and_skips_uncovered_work(self):
++        table = Profile("test", {bucket_key(_step(), "native"): Estimate(1000, 60, 10, 12)})
++        adapter = DynamicCP(replace(self.config, mode="auto"), self.capacity, "test", 2048, 0, table)
++        adapter.prepare(_state(), 8)
++        self.assertEqual(adapter.pending.plan.layout, "rs")
++        adapter.finish_partition(True)
++        # Only the native -> RS transition is measured. RS -> RS must fall
++        # back without computing candidate layouts on this unsampled step.
++        with patch("vllm_ascend.worker.v2.dynamic_cp.policy.build_plan", side_effect=AssertionError):
++            adapter.prepare(_state(), 8)
++        self.assertIsNone(adapter.pending)
++        adapter.finish_partition(True)
++        self.assertEqual(adapter.previous, "native")
++
++    def test_unsampled_decisions_keep_the_same_capacity_checks(self):
++        for mode in ("auto", "force_rs"):
++            for step in (_step(), _step(n=8, q=1024, h=0), _step(n=7), _step(n=9, q=128)):
++                config = replace(self.config, mode=mode)
++                profile = Profile("test", {bucket_key(step, "native"): Estimate(1000, 80, 10, 16)})
++                args = (step, config, self.capacity, 2048, profile, "native")
++                observed = decide(*args)
++                with patch("vllm_ascend.worker.v2.dynamic_cp.policy.build_plan", wraps=build_plan) as build:
++                    fast = decide(*args, observe=False)
++                    self.assertEqual([c.args[1] for c in build.call_args_list], ["rs"])
++                if observed.plan.layout == "native":
++                    self.assertIsNone(fast)
++                else:
++                    self.assertEqual(fast.plan, observed.plan)
++
++    def test_shadow_observes_but_never_commits_or_logs_request_ids(self):
++        adapter = DynamicCP(replace(self.config, mode="shadow", sample_every_steps=2), self.capacity, "test", 2048, 0)
++        state = _state()
++        state.req_ids[0] = "private-request"
++        with patch("vllm_ascend.worker.v2.dynamic_cp.telemetry.logger.info") as info:
++            adapter.prepare(state, 8)
++            self.assertIsNone(adapter.pending)
++            adapter.prepare(state, 8)
++            self.assertIsNone(adapter.pending)
++            self.assertEqual(info.call_count, 1)
++            record = info.call_args.args[1]
++            self.assertNotIn("private-request", record)
++            self.assertIn('"choice":"native"', record)
++            self.assertIn('"padding":448', record)
++            self.assertIn('"layout":"rs"', record)
++
++    def test_shadow_reports_the_actual_rotated_comparison(self):
++        config = replace(self.config, mode="shadow", pcp_layout="rotate", sample_every_steps=1)
++        profile = Profile("test", {bucket_key(_step(), "native"): Estimate(1000, 40, 10, 12)})
++        adapter = DynamicCP(config, self.capacity, "test", 2048, 0, profile)
++        with patch("vllm_ascend.worker.v2.dynamic_cp.telemetry.logger.info") as info:
++            adapter.prepare(_state(), 8)
++        record = json.loads(info.call_args.args[1])
++        self.assertEqual((record["choice"], record["would_choose"]), ("native", "rotate"))
++        self.assertEqual(record["rotated_baseline"]["segments"], [36] * 8)
++        self.assertEqual(record["alternative"]["segments"], [4] * 8)
++        self.assertIsNone(adapter.pending)
++
++    def test_verify_includes_empty_and_rejected_steps(self):
++        calls = []
++
++        def agree(signature):
++            calls.append(signature)
++            return True
++
++        config = replace(self.config, verify_plan=True)
++        adapter = DynamicCP(config, self.capacity, "test", 2048, 0, agree=agree)
++        adapter.prepare(None, 8)
++        for field, value in (
++            ("num_scheduled_tokens", 0),
++            ("num_scheduled_tokens", 1),
++            ("num_computed_prefill_tokens_np", -1),
++            ("is_prefilling_np", False),
++            ("prefill_runs_as_decode_np", True),
++            ("num_draft_tokens_np", 1),
++            ("prefill_len_np", 1030),
++        ):
++            state = _state()
++            if getattr(state, field) is None:
++                setattr(state, field, np.zeros(32, dtype=int))
++            getattr(state, field)[0] = value
++            adapter.prepare(state, 8)
++            self.assertIsNone(adapter.pending)
++        self.assertEqual(len(calls), 8)
++        disagree = DynamicCP(config, self.capacity, "test", 2048, 0, agree=lambda _: False)
++        with self.assertRaisesRegex(RuntimeError, "differ across ranks"):
++            disagree.prepare(_state(), 8)
++        self.assertIsNone(disagree.pending)
++
++    def test_device_samples_do_not_wait_or_publish_abandoned_work(self):
++        config = replace(self.config, mode="auto", sample_every_steps=1, sample_device_time=True)
++        profile = Profile("test", {bucket_key(_step(), "native"): Estimate(1000, 60, 10, 12)})
++        events = [Mock(spec=["record", "query", "elapsed_time"]) for _ in range(5)]
++        events[0].elapsed_time.return_value = 1.5
++        events[1].query.side_effect = [False, True]
++        events[3].elapsed_time.return_value = 2.0
++        events[4].query.return_value = True
++        timer = StreamTimer(Mock(side_effect=events), 0.5, "test")
++        adapter = DynamicCP(config, self.capacity, "test", 2048, 0, profile, timer=timer)
++        with patch("vllm_ascend.worker.v2.dynamic_cp.telemetry.logger.info") as info:
++            adapter.prepare(_state(), 8)
++            adapter.finish_partition(True)
++            adapter.finish_step(True)
++            events[0].elapsed_time.assert_not_called()
++            # Drop this step before partition. It must not consume an end event.
++            adapter.prepare(_state(), 8)
++            adapter.finish_step(False)
++            self.assertIsNone(adapter.pending)
++            adapter.finish_partition(True)  # An intervening native step
++            adapter.prepare(_state(), 8)
++            adapter.finish_partition(True)
++            adapter.finish_step(True)
++        samples = [json.loads(c.args[1]) for c in info.call_args_list if c.args[0] == "dynamic_cp_timing %s"]
++        self.assertEqual([s["step_id"] for s in samples], [1, 3])
++        self.assertEqual([s["forward_stream_ema_us"] for s in samples], [1500, 1750])
++
++    def test_frozen_dispatch_rejects_reused_buffers(self):
++        adapter = DynamicCP(self.config, self.capacity, "test", 2048, 1)
++        state = _state()
++        adapter.prepare(state, 8)
++        self.assertEqual(adapter.validate_dispatch(state.num_scheduled_tokens, state.is_prefilling_np), 72)
++        state.num_scheduled_tokens[0] += 1
++        with self.assertRaisesRegex(RuntimeError, "frozen"):
++            adapter.validate_dispatch(state.num_scheduled_tokens, state.is_prefilling_np)
++        self.assertIsNone(adapter.pending)
++        state = _state()
++        adapter.prepare(state, 8)
++        with self.assertRaisesRegex(RuntimeError, "frozen"):
++            adapter.validate_dispatch(state.num_scheduled_tokens, state.is_prefilling_np[:0])
++
++
++class TestDynamicRuntime(TestCase):
++    def setUp(self):
++        pc = SimpleNamespace(
++            prefill_context_parallel_size=8,
++            tensor_parallel_size=1,
++            data_parallel_size=1,
++            pipeline_parallel_size=1,
++            decode_context_parallel_size=1,
++            nnodes=1,
++            use_ubatching=False,
++            enable_expert_parallel=True,
++            pcp_shard_decode_requests=True,
++        )
++        model = SimpleNamespace(
++            enforce_eager=True,
++            runner_type="generate",
++            is_multimodal_model=False,
++            enable_prompt_embeds=False,
++            is_hybrid=False,
++            is_encoder_decoder=False,
++            architecture="decoder",
++            dtype="bf16",
++            quantization=None,
++            max_model_len=65536,
++            hf_text_config=SimpleNamespace(index_topk=64, hidden_size=256, num_experts_per_tok=4),
++        )
++        self.vc = SimpleNamespace(
++            parallel_config=pc,
++            model_config=model,
++            speculative_config=None,
++            kv_transfer_config=None,
++            lora_config=None,
++            cache_config=SimpleNamespace(cache_dtype="auto"),
++            attention_config=SimpleNamespace(hisparse_config=None, indexer_kv_dtype="auto"),
++            scheduler_config=SimpleNamespace(max_num_batched_tokens=8192),
++        )
++
++    def test_runtime_exclusions(self):
++        vc = self.vc
++        self.assertIsNone(unsupported_reason(vc))
++        for obj, attr, value in (
++            (vc.parallel_config, "nnodes", 2),
++            (vc.parallel_config, "decode_context_parallel_size", 2),
++            (vc.parallel_config, "tensor_parallel_size", 2),
++            (vc.parallel_config, "pipeline_parallel_size", 2),
++            (vc.parallel_config, "data_parallel_size", 2),
++            (vc.parallel_config, "prefill_context_parallel_size", 16),
++            (vc.parallel_config, "use_ubatching", True),
++            (vc.model_config, "is_multimodal_model", True),
++            (vc.model_config, "enable_prompt_embeds", True),
++            (vc.model_config, "is_hybrid", True),
++            (vc.model_config, "enforce_eager", False),
++            (vc, "speculative_config", object()),
++            (vc, "kv_transfer_config", object()),
++            (vc, "lora_config", object()),
++            (vc.attention_config, "hisparse_config", object()),
++        ):
++            with self.subTest(attr=attr), patch.object(obj, attr, value):
++                self.assertIsNotNone(unsupported_reason(vc))
++
++    def test_real_layer_topk_and_buffer_limits_are_part_of_runtime_identity(self):
++        class SFA:
++            pass
++
++        class Indexer:
++            topk_tokens = 64
++            n_head, head_dim = 8, 32
++            enable_sparse_li_c8 = enable_sparse_li_c4 = False
++            num_cache_tensors = 1
++            k_cache = SimpleNamespace(prefix="indexer.k_cache", cache_enabled=True)
++
++        class Impl:
++            use_pcp = True
++            supports_dense_mha_prefill = skip_topk = uses_packed_sfa_main_cache = False
++            indexer = SimpleNamespace(impl=Indexer())
++            num_heads, kv_lora_rank, qk_rope_head_dim = 8, 32, 16
++            q_lora_rank, qk_nope_head_dim, v_head_dim = 32, 16, 32
++            topk_indices_buffer = np.empty((772, 64), dtype=np.int32)
++            kv_sharing_target_layer_name = None
++            _parallel_o_proj = None
++            preprocess_type = "unfused"
++
++        # Top-k reuse and cross-layer KV sharing require different capabilities.
++        reuse = Impl()
++        reuse.skip_topk = True
++        reuse.indexer = None
++        layers = {"attn": SimpleNamespace(impl=Impl()), "reuse": SimpleNamespace(impl=reuse)}
++        self.vc.compilation_config = SimpleNamespace(static_forward_context=layers)
++        spec = SimpleNamespace(block_size=128, dtype="bf16", head_size=48, num_kv_heads=1, scale_dtype="fp16")
++        builder = SimpleNamespace(_rope_capacity=1088, _max_num_reqs=63, _slot_capacity=4001)
++        groups = [
++            SimpleNamespace(
++                backend=b,
++                layer_names=["attn", "reuse"] if b is SFA else ["indexer.k_cache"],
++                kv_cache_spec=spec,
++                kernel_block_size=128,
++                kernel_block_table=np.empty((1, 50, 1)),
++                metadata_builders=[builder] if b is Indexer else [SimpleNamespace()],
++            )
++            for b in (SFA, Indexer)
++        ]
++        config = SimpleNamespace(
++            enable_pcp_o_proj_weight_sharding=True,
++            enable_fused_mc2=0,
++            enable_prefill_mc2=False,
++            _megamoe_supported=False,
++            megamoe_shared_expert_fusion=False,
++            mega_moe_max_tokens=0,
++            kvpp_config=SimpleNamespace(size=1),
++            sparse_kv_offload_config=SimpleNamespace(enabled=False),
++        )
++        runner = SimpleNamespace(
++            vllm_config=self.vc,
++            model_config=self.vc.model_config,
++            attn_groups=[groups],
++            ascend_config=config,
++            input_buffers=SimpleNamespace(max_num_tokens=8192, max_num_reqs=64),
++        )
++        manager = SimpleNamespace(
++            _local_block_tables=(np.empty((64, 1)),),
++            _gathered_kv_slot_mappings=np.empty((2, 4096)),
++            _global_batch_slot_mappings=np.empty((2, 8192)),
++            _hidden_restore_idx_buffer=np.empty(7000),
++            input_buffers=runner.input_buffers,
++            pcp_world_size=8,
++            _moe_is_padding=np.empty(4000),
++        )
++        cap = _capacity(runner, manager, 1116)
++        self.assertEqual(cap, Capacity(1088, 50, 4000, 1088, max_global_rows=7000))
++        with patch.object(manager, "_global_batch_slot_mappings", np.empty((2, 3000))):
++            self.assertEqual(_capacity(runner, manager, 1116), replace(cap, max_global_rows=3000))
++        mc2 = SimpleNamespace(use_cann_megamoe=lambda _: True, get_mc2_tokens_capacity=lambda: 512)
++        with (
++            patch.dict("sys.modules", {"vllm_ascend.ascend_forward_context": mc2}),
++            patch.object(config, "enable_fused_mc2", 1),
++            patch.object(config, "mega_moe_max_tokens", 4096),
++        ):
++            self.assertEqual(_capacity(runner, manager, 1116), Capacity(512, 50, 1024, 512, max_global_rows=7000))
++        info = _sfa_spec(runner, SFA, Indexer, Impl)
++        self.assertEqual(info["top_k"], 64)
++        self.assertEqual(info["topk_rows"], 772)
++        key = _runtime_key(info, cap, "PR", (), ())
++        self.assertNotEqual(key, _runtime_key(info, cap, "DT", (), ()))
++        for obj, attr, value in (
++            (Impl, "v_head_dim", 64),
++            (spec, "scale_dtype", "fp32"),
++            (self.vc.cache_config, "cache_dtype", "int8"),
++            (self.vc.parallel_config, "pcp_shard_decode_requests", False),
++            (config, "enable_prefill_mc2", True),
++            (config, "_megamoe_supported", True),
++            (config, "megamoe_shared_expert_fusion", True),
++            (config, "mega_moe_max_tokens", 4096),
++        ):
++            with self.subTest(attr=attr), patch.object(obj, attr, value):
++                changed = _sfa_spec(runner, SFA, Indexer, Impl)
++                self.assertNotEqual(key, _runtime_key(changed, cap, "PR", (), ()))
++        for obj, attr, value, message in (
++            (Indexer, "topk_tokens", 32, "top-k"),
++            (groups[0], "backend", object, "backend"),
++            (groups[1], "metadata_builders", [], "capacity"),
++            (groups[1], "metadata_builders", [SimpleNamespace(_rope_capacity=64)], "capacity"),
++            (groups[1], "layer_names", ["other"], "mismatched"),
++            (Indexer.k_cache, "cache_enabled", False, "disabled"),
++            (reuse, "topk_indices_buffer", None, "missing shared top-k"),
++            (reuse, "topk_indices_buffer", np.empty((772, 32)), "buffer shape"),
++            (reuse, "kv_sharing_target_layer_name", "attn", "KV sharing"),
++            (config.kvpp_config, "size", 8, "KVPP"),
++            (config.sparse_kv_offload_config, "enabled", True, "offload"),
++        ):
++            with self.subTest(attr=attr), patch.object(obj, attr, value), self.assertRaisesRegex(ValueError, message):
++                _sfa_spec(runner, SFA, Indexer, Impl)
+diff --git a/tests/ut/worker/test_dynamic_cp_calibration.py b/tests/ut/worker/test_dynamic_cp_calibration.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..dc095f7a3c2d35fe750901c6a4255fe4145b4124
+--- /dev/null
++++ b/tests/ut/worker/test_dynamic_cp_calibration.py
+@@ -0,0 +1,77 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++import json
++from pathlib import Path
++from tempfile import TemporaryDirectory
++from unittest import TestCase
++
++from vllm_ascend.worker.v2.dynamic_cp.calibration import Estimate, calibrate, load_profile
++
++
++def _pairs(bucket="balanced"):
++    row = dict(runtime_key="runtime-A", pcp_layout="native", bucket=bucket, p90_guard_passed=True)
++    train = [(900, 10), (900, 35), (1000, 100), (1100, 15), (1100, 90)]
++    pairs = [dict(row, split="train", native_us=n, rs_us=n - d) for n, d in train]
++    return pairs + [dict(row, split="validation", native_us=1000, rs_us=1000 - d) for d in [35] * 8 + [30, -12]]
++
++
++class TestDynamicCPCalibration(TestCase):
++    def setUp(self):
++        temp = TemporaryDirectory()
++        self.addCleanup(temp.cleanup)
++        self.path = Path(temp.name) / "profile.json"
++
++    def load(self, table):
++        self.path.write_text(json.dumps(table), encoding="utf-8")
++        return load_profile(str(self.path), "runtime-A", "native")
++
++    def test_paired_median_held_out_p90_and_strict_replay(self):
++        table, report = calibrate(map(json.dumps, _pairs()))
++        profile = self.load(table)
++        # Median of the differences is 35. Subtracting the two medians gives 100.
++        self.assertEqual(profile.lookup("balanced"), Estimate(1000, 35, 5, 5))
++        replay = report["validation_replay"]
++        self.assertEqual(replay["0%"], {"rs_selected": 10, "mischoices": 1, "loss_us": 12, "forgone_us": 0})
++        self.assertEqual(replay["1%"], replay["0%"])
++        self.assertEqual(replay["3%"], {"rs_selected": 0, "mischoices": 0, "loss_us": 0, "forgone_us": 310})
++        self.assertEqual(self.load(dict(reversed(table.items()))).digest, profile.digest)
++        table["buckets"]["balanced"]["error_us"] += 1
++        self.assertNotEqual(self.load(table).digest, profile.digest)
++
++    def test_exclude_whole_bucket_on_guard_failure_or_insufficient_data(self):
++        risky = _pairs("risk")
++        risky[-1]["p90_guard_passed"] = False
++        rows = _pairs() + risky + _pairs("few_train")[1:] + _pairs("few_validation")[:-1]
++        table, report = calibrate(map(json.dumps, rows))
++        self.assertEqual(report["excluded_buckets"], 3)
++        self.assertEqual(list(table["buckets"]), ["balanced"])
++        self.assertIsNone(self.load(table).lookup("risk"))
++
++    def test_reject_mixed_or_invalid_pairs(self):
++        for override in ({"runtime_key": "runtime-B"}, {"pcp_layout": "rotate"}, {"rs_us": True}, {"native_us": 0}):
++            rows = _pairs()
++            rows[-1].update(override)
++            with self.subTest(override=override), self.assertRaises(ValueError):
++                calibrate(map(json.dumps, rows))
++
++    def test_reject_stale_or_unsafe_tables(self):
++        table, _ = calibrate(map(json.dumps, _pairs()))
++        for override in ({"version": 2}, {"runtime_key": "runtime-B"}, {"pcp_layout": "rotate"}):
++            with self.subTest(override=override), self.assertRaises(ValueError):
++                self.load(table | override)
++        row = table["buckets"]["balanced"]
++        for override in (
++            {"p90_guard_passed": False},
++            {"samples": 4},
++            {"validation_samples": 9},
++            {"delta_us": 1000},
++            {"error_us": -1},
++            {"error_us": False},
++            {"native_us": 1000.0},
++            {"unexpected": 1},
++        ):
++            with self.subTest(override=override), self.assertRaises(ValueError):
++                self.load(table | {"buckets": {"balanced": row | override}})
++        self.path.write_text('{"version":1,' + json.dumps(table)[1:], encoding="utf-8")
++        with self.assertRaisesRegex(ValueError, "Duplicate"):
++            load_profile(str(self.path), "runtime-A", "native")
+diff --git a/tests/ut/worker/test_dynamic_cp_layout.py b/tests/ut/worker/test_dynamic_cp_layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..185d27427375b925cc650f438f03a0be5b69229f
+--- /dev/null
++++ b/tests/ut/worker/test_dynamic_cp_layout.py
+@@ -0,0 +1,86 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++
++import random
++import unittest
++
++from vllm_ascend.worker.v2.dynamic_cp.layout import build_plan, features, native_peak, validate_plan
++from vllm_ascend.worker.v2.dynamic_cp.types import Plan, StepSnapshot
++
++
++def _step(q, h, width=8):
++    return StepSnapshot(1, tuple(map(str, range(len(q)))), q, h, width)
++
++
++class TestDynamicCPLayout(unittest.TestCase):
++    def test_frozen_rows_and_empty_queries(self):
++        q, h = [5, 0, 7], [0, 100, 3]
++        step = _step(q, h, width=2)
++        q[0] = h[2] = 99
++        self.assertEqual(step.h, (0, 100, 3))
++        # The middle row takes no rotation slot. The two mirrored chunks
++        # move together even when the last chunk is short.
++        native = build_plan(step, "native")
++        self.assertEqual(
++            native.chunks_by_rank, (((0, 0, 2), (2, 0, 2), (2, 6, 1)), ((0, 2, 2), (0, 4, 1), (2, 2, 2), (2, 4, 2)))
++        )
++        rotate = build_plan(step, "rotate")
++        self.assertEqual(
++            rotate.chunks_by_rank, (((0, 0, 2), (2, 2, 2), (2, 4, 2)), ((0, 2, 2), (0, 4, 1), (2, 0, 2), (2, 6, 1)))
++        )
++
++    def test_tail_imbalance(self):
++        for q, peak in ((16, 64), (17, 96), (18, 128), (19, 128), (32, 128), (33, 192), (192, 768)):
++            with self.subTest(q=q):
++                step = _step((q,) * 32, (1024,) * 32)
++                native, rotate, rs = (build_plan(step, layout) for layout in ("native", "rotate", "rs"))
++                self.assertEqual(native.max_rows, peak)
++                self.assertEqual(rotate.rank_real_rows, (4 * q,) * 8)
++                self.assertEqual(rs.rank_real_rows, rotate.rank_real_rows)
++                self.assertEqual(rs.max_segment_len, q)
++                if q == 18:
++                    self.assertEqual(native.rank_real_rows, (64,) * 7 + (128,))
++                    self.assertEqual([p.padding_rows for p in (native, rotate, rs)], [448, 0, 0])
++                    self.assertEqual([p.max_segments for p in (native, rotate, rs)], [64, 36, 4])
++
++    def test_rs_tiebreaks_and_request_order(self):
++        step = _step((0, 4, 4, 3, 4, 3, 2), (0, 1, 9, 0, 1, 0, 0), width=2)
++        # Row 2 has the longest prefix among the 4-token queries. At equal
++        # row loads, the next 4-token job goes to the rank with fewer scans.
++        rs = build_plan(step, "rs")
++        self.assertEqual(rs.chunks_by_rank, (((2, 0, 4), (3, 0, 3), (5, 0, 3)), ((1, 0, 4), (4, 0, 4), (6, 0, 2))))
++
++    def test_skewed_history_changes_indexer_cost(self):
++        step = _step((128,) * 8, (32768,) + (2048,) * 7)
++        for layout, scans in (("native", 761_920), ("rs", 4_202_560)):
++            per_rank = features(step, build_plan(step, layout), 2048)
++            self.assertEqual(max(f.scan_pairs for f in per_rank), scans)
++            self.assertEqual({f.sparse_pairs for f in per_rank}, {262_144})
++
++    def test_mixed_queries_cover_every_token_once(self):
++        rng = random.Random(124)
++        for width in (2, 4, 8, 16):
++            for n in (0, 1, 8, 31):
++                q = tuple(rng.randrange(96) for _ in range(n))
++                h = tuple(rng.choice((0, 23, 8192, 1_048_576)) for _ in range(n))
++                step = _step(q, h, width)
++                self.assertEqual(native_peak(step), build_plan(step, "native").max_rows)
++                visible = [h[i] + j + 1 for i, length in enumerate(q) for j in range(length)]
++                for layout in ("native", "rotate", "rs"):
++                    with self.subTest(width=width, n=n, layout=layout):
++                        plan = build_plan(step, layout)
++                        validate_plan(step, plan)
++                        counts = features(step, plan, 32)
++                        self.assertEqual(sum(f.rows for f in counts), len(visible))
++                        self.assertEqual(sum(f.scan_pairs for f in counts), sum(visible))
++                        self.assertEqual(sum(f.sparse_pairs for f in counts), sum(min(32, k) for k in visible))
++
++    def test_invalid_segments_are_rejected(self):
++        step = _step((4,), (0,), width=2)
++        for plan in (
++            Plan("native", (((0, 0, 2),), ((0, 1, 2),))),
++            Plan("native", (((0, 0, 2),), ())),
++            Plan("rs", (((0, 0, 2),), ((0, 2, 2),))),
++        ):
++            with self.subTest(plan=plan), self.assertRaises(ValueError):
++                validate_plan(step, plan)
+diff --git a/tests/ut/worker/test_pcp_manager_v2.py b/tests/ut/worker/test_pcp_manager_v2.py
+index 56f1071c55d93bf3b14cf0fecf3e69c28a8b924d..82eef8219fa4ecf7f78dd6e2ebd5fc452e656263 100644
+--- a/tests/ut/worker/test_pcp_manager_v2.py
++++ b/tests/ut/worker/test_pcp_manager_v2.py
+@@ -48,6 +48,11 @@ from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
+ from vllm_ascend.utils import vllm_version_is
+ from vllm_ascend.worker.v2 import states as states_module
+ from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
++from vllm_ascend.worker.v2.dynamic_cp.adapter import DynamicCP
++from vllm_ascend.worker.v2.dynamic_cp.config import DynamicCPConfig
++from vllm_ascend.worker.v2.dynamic_cp.layout import build_plan, native_peak
++from vllm_ascend.worker.v2.dynamic_cp.policy import Capacity
++from vllm_ascend.worker.v2.dynamic_cp.types import StepSnapshot
+ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
+ from vllm_ascend.worker.v2.model_states.default import AscendModelState
+ from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
+@@ -182,6 +187,167 @@ def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
+     return block_tables
+ 
+ 
++def _dynamic_manager(rank, mode, tables, ep=False):
++    config = _make_pcp_config(CUDAGraphMode.NONE)
++    config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, enable_expert_parallel=ep)
++    manager = _make_factory_pcp_manager(config, rank, batch_capacity=256, block_tables=tables)
++    manager._dynamic_cp = DynamicCP(
++        config=DynamicCPConfig(mode=mode),
++        capacity=Capacity(max_rows=54, max_segments=16, max_gather_rows=8 * 256, max_segment_len=54),
++        runtime_key="test",
++        top_k=2048,
++        rank=rank,
++    )
++    return manager
++
++
++def _dynamic_prefill(counts, history):
++    batch = _make_policy_batch(counts, [True] * len(counts))
++    batch.req_ids = [f"req-{i}" for i in range(batch.num_reqs)]
++    batch.positions += history - int(batch.num_computed_tokens_np[0])
++    batch.num_computed_tokens_np.fill(history)
++    batch.num_computed_prefill_tokens_np.fill(history)
++    batch.prefill_len_np.fill(96)
++    batch.seq_lens_np = history + batch.num_scheduled_tokens
++    batch.seq_lens_cpu_upper_bound = torch.from_numpy(batch.seq_lens_np)
++    batch.seq_lens.copy_(batch.seq_lens_cpu_upper_bound)
++    batch.is_padding.zero_()
++    batch.decode_graph_eligible = False
++    return batch
++
++
++def _dynamic_dispatch(manager, batch):
++    state = vllm_model_runner.BatchReqState(
++        req_ids=batch.req_ids,
++        num_scheduled_tokens=batch.num_scheduled_tokens,
++        num_tokens=batch.num_tokens,
++        num_draft_tokens_np=None,
++        idx_mapping_np=batch.idx_mapping_np,
++        prefill_len_np=batch.prefill_len_np,
++        num_computed_prefill_tokens_np=batch.num_computed_prefill_tokens_np,
++        is_prefilling_np=batch.is_prefilling_np,
++        has_prefill=True,
++        max_seq_len_np=None,
++        prefill_runs_as_decode_np=None,
++        decode_graph_eligible=False,
++    )
++    manager.set_dispatch_batch_req_state(manager.prepare_pcp_batch_req_state(state))
++    width = manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np)
++    return BatchExecutionDescriptor(CUDAGraphMode.NONE, width, None)
++
++
++@pytest.mark.parametrize("world", [2, 4, 8, 16])
++def test_dynamic_native_bound_matches_upstream_dispatch_and_chunks(world):
++    manager = AscendPCPManager(world, 0, torch.device("cpu"), shard_decode_requests=True)
++    rng = np.random.default_rng(124)
++    for q in (np.arange(4 * world + 1), *rng.integers(0, 4096, size=(12, 32))):
++        step = StepSnapshot(0, tuple(map(str, range(len(q)))), tuple(q), (0,) * len(q), world)
++        prefill = np.ones(len(q), dtype=np.bool_)
++        plan = build_plan(step, "native")
++        assert native_peak(step) == plan.max_rows == manager.get_num_tokens_for_dispatch(q, prefill)
++        for rank in range(world):
++            assert plan.chunks_by_rank[rank] == tuple(manager._iter_rank_chunks(rank, q, prefill))
++
++
++def test_dynamic_plan_does_not_leak_into_dummy_or_cancelled_dispatch():
++    manager = _dynamic_manager(0, "force_rs", _cpu_block_tables(capacity=256))
++    batch = _dynamic_prefill([18] * 8, 10)
++    for cancel in (False, True):
++        assert _dynamic_dispatch(manager, batch).num_tokens == 18
++        if cancel:
++            manager.clear_dispatch_plan()
++        else:
++            manager.set_dispatch_batch_req_state(batch, allow_dynamic=False)
++        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 32
++
++
++@pytest.mark.parametrize("mode,segments", [("force_rs", 1), ("force_rotate", 9)])
++@pytest.mark.parametrize("ep", [False, True])
++def test_dynamic_pcp_switch_preserves_slots_positions_and_sampling(mode, segments, ep):
++    tables = _cpu_block_tables(capacity=256)
++    managers = [_dynamic_manager(rank, mode, tables, ep) for rank in range(8)]
++    # req-0 continues across both layout transitions. The single-request steps
++    # use native PCP, including padding for ranks with a truncated tail.
++    for counts, history, width in (([34], 10, 6), ([18] * 8, 44, 18), ([34], 62, 6)):
++        batch = _dynamic_prefill(counts, history)
++        row = torch.repeat_interleave(batch.idx_mapping, torch.from_numpy(batch.num_scheduled_tokens))
++        slots = row * 128 + batch.positions
++        global_slots = torch.stack([slots, slots + 1024])
++
++        def compute_slots(idx_mapping, query_start_loc, positions, num_tokens, *, out, source_slots=global_slots):
++            return out[:, :num_tokens].copy_(source_slots)
++
++        tables.compute_slot_mappings = compute_slots
++        parts = []
++        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
++            for manager in managers:
++                desc = _dynamic_dispatch(manager, batch)
++                assert desc.num_tokens == width
++                local = manager.partition_batch(batch, desc)
++                assert manager._dynamic_cp.pending is None
++                assert local.num_tokens_after_padding == width
++                assert local.pcp.global_num_tokens == batch.num_tokens
++                assert local.has_prefill and local.is_prefilling_np.all()
++                starts = local.positions.numpy()[local.query_start_loc_np[:-1]]
++                np.testing.assert_array_equal(local.num_computed_tokens_np, starts)
++                np.testing.assert_array_equal(local.seq_lens_np, starts + local.num_scheduled_tokens)
++                if len(counts) == 8:
++                    assert local.num_reqs == segments
++                parts.append(local)
++        gathered = torch.cat([part.input_ids for part in parts])
++        positions = torch.cat([part.positions for part in parts])
++        # EP routes local tokens. Otherwise every rank sees the full MoE gather.
++        masks = [torch.arange(width) >= part.num_tokens for part in parts]
++        valid = ~torch.cat(masks)
++        for part, mask in zip(parts, masks, strict=True):
++            torch.testing.assert_close(part.is_padding, mask if ep else ~valid)
++        # Each input ID encodes its original global token index plus 100.
++        source = gathered[valid].long() - 100
++        torch.testing.assert_close(source.sort().values, torch.arange(batch.num_tokens))
++        torch.testing.assert_close(positions[valid], batch.positions[source])
++        expected = global_slots.new_full((2, 8 * width), -1)
++        expected[:, valid] = global_slots[:, source]
++        for manager, local in zip(managers, parts, strict=True):
++            torch.testing.assert_close(manager.prepare_slot_mappings(), expected)
++            context = manager.build_attention_context()
++            indexer = build_pcp_ordered_slot_mapping(global_slots[1], context, torch.empty_like(expected[1]))
++            torch.testing.assert_close(indexer, expected[1])
++            with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
++                group.return_value.all_gather.return_value = gathered
++                restored, _, sampling_batch = manager.restore_for_sampling(local.input_ids, None)
++            torch.testing.assert_close(restored, batch.input_ids)
++            assert sampling_batch is batch
++
++
++@pytest.mark.parametrize("mismatch", ["order", "history", "width", "count", "slots", "phase", "offsets", "graph"])
++def test_dynamic_pcp_rejects_committed_mismatch_and_clears_plan(mismatch):
++    manager = _dynamic_manager(0, "force_rs", _cpu_block_tables(capacity=256))
++    batch = _dynamic_prefill([18] * 8, 10)
++    desc = _dynamic_dispatch(manager, batch)
++    assert desc.num_tokens == 18
++    if mismatch == "order":
++        batch.req_ids.reverse()
++    elif mismatch == "history":
++        batch.num_computed_tokens_np[0] += 1
++    elif mismatch == "count":
++        batch.num_reqs -= 1
++    elif mismatch == "slots":
++        batch.idx_mapping_np[0] += 1
++    elif mismatch == "phase":
++        batch.is_prefilling_np = batch.is_prefilling_np[:0]
++    elif mismatch == "offsets":
++        batch.query_start_loc_np[1] += 1
++    elif mismatch == "graph":
++        desc = replace(desc, cg_mode=CUDAGraphMode.PIECEWISE)
++    else:
++        desc = replace(desc, num_tokens=17)
++    with pytest.raises(RuntimeError):
++        manager.partition_batch(batch, desc)
++    assert manager._dynamic_cp.pending is None
++    next_batch = _dynamic_prefill([18] * 8, 10)
++    assert manager.get_num_tokens_for_dispatch(next_batch.num_scheduled_tokens, next_batch.is_prefilling_np) == 32
++
++
+ @pytest.mark.parametrize("dcp_size", [1, 2])
+ def test_partition_refreshes_restore_and_write_indices_across_steps(dcp_size):
+     config = _make_pcp_config(
+diff --git a/vllm_ascend/ascend_config.py b/vllm_ascend/ascend_config.py
+index 5327ab0c1a5e210772f118a417521297a5e2d5f3..046051987393969801a6da6ff0275b0c011a0363 100644
+--- a/vllm_ascend/ascend_config.py
++++ b/vllm_ascend/ascend_config.py
+@@ -36,6 +36,7 @@ from vllm_ascend.config_utils import config
+ from vllm_ascend.device.device_config import get_ascend_device_type, is_950
+ from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, HardwareCapability, get_current_hardware_profile
+ from vllm_ascend.distributed.expert_transfer.expert_offload_config import validate_expert_offload_config
++from vllm_ascend.worker.v2.dynamic_cp.config import DynamicCPConfig
+ 
+ if TYPE_CHECKING:
+     from vllm.config import VllmConfig
+@@ -916,6 +917,7 @@ class AscendConfig:
+     ascend_warmup_config: AscendWarmupConfig = dataclasses.field(default_factory=AscendWarmupConfig)
+     eplb_config: EplbConfig = dataclasses.field(default_factory=EplbConfig)
+     rejection_sampler_config: RejectionSamplerConfig = dataclasses.field(default_factory=RejectionSamplerConfig)
++    dynamic_cp: DynamicCPConfig = dataclasses.field(default_factory=DynamicCPConfig)
+     rl_config: RlConfig = dataclasses.field(default_factory=RlConfig)
+     quantized_all_reduce_config: QuantizedAllReduceConfig = dataclasses.field(default_factory=QuantizedAllReduceConfig)
+ 
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/__init__.py b/vllm_ascend/worker/v2/dynamic_cp/__init__.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f4076fe9d3d27313c27ddf7af6700c8276438b65
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/__init__.py
+@@ -0,0 +1,3 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Step-level prefill layouts for the Ascend MRV2 PCP manager."""
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/adapter.py b/vllm_ascend/worker/v2/dynamic_cp/adapter.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..8b87beaa23bbce4c1d4c0fc7f5b9b502fc09987b
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/adapter.py
+@@ -0,0 +1,206 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Bind exactly one host-side decision to the MRV2 dispatch/partition pair."""
++
++import hashlib
++from collections.abc import Callable
++from dataclasses import dataclass
++from time import perf_counter_ns
++
++import numpy as np
++
++from .calibration import Profile
++from .config import DynamicCPConfig
++from .layout import validate_plan
++from .policy import Capacity, decide
++from .telemetry import StreamTimer, log_sample
++from .types import Plan, StepSnapshot
++
++
++@dataclass(frozen=True, slots=True)
++class Pending:
++    step: StepSnapshot
++    plan: Plan
++    state_slots: tuple[int, ...]
++
++
++def _pure_prefill(state) -> bool:
++    if state is None or not state.has_prefill or not len(state.req_ids):
++        return False
++    q = state.num_scheduled_tokens
++    history = state.num_computed_prefill_tokens_np
++    shape = (len(state.req_ids),)
++    mask = state.prefill_runs_as_decode_np
++    drafts = state.num_draft_tokens_np
++    return (
++        q.shape == history.shape == state.is_prefilling_np.shape == state.prefill_len_np.shape == shape
++        and state.idx_mapping_np.shape == shape
++        and np.all(q > 1)
++        and np.all(state.is_prefilling_np)
++        and (mask is None or (mask.shape == shape and not np.any(mask)))
++        and (drafts is None or (drafts.shape == shape and not np.any(drafts)))
++        and np.all(history >= 0)
++        and np.all(q <= state.prefill_len_np - history)
++        and state.num_tokens == q.sum()
++    )
++
++
++class DynamicCP:
++    """MRV2 calls dispatch and partition serially on the runner's host thread.
++
++    No plan survives partition. In-flight forwards retain their normal PCP
++    metadata, never a reference to mutable request-state arrays.
++    """
++
++    def __init__(
++        self,
++        config: DynamicCPConfig,
++        capacity: Capacity,
++        runtime_key: str,
++        top_k: int,
++        rank: int,
++        profile: Profile | None = None,
++        agree: Callable[[bytes], bool] | None = None,
++        timer: StreamTimer | None = None,
++    ) -> None:
++        self.config = config
++        self.capacity = capacity
++        self.runtime_key = runtime_key
++        self.top_k = top_k
++        self.rank = rank
++        self.profile = profile
++        self._agree = agree
++        self._timer = timer
++        self._partitioned = False
++        self.step_id = 0
++        self.previous = "native"
++        self.pending: Pending | None = None
++        self._eligible = 0
++        self._ema_us = 0.0
++
++    def prepare(self, state, world_size: int) -> None:
++        self.pending = None
++        self._partitioned = False
++        self.step_id += 1
++        decision = None
++        step = None
++        sampled = False
++        if _pure_prefill(state):
++            self._eligible += 1
++            sampled = self._eligible % self.config.sample_every_steps == 0
++            # No crossover can be learned without paired measurements. Avoid
++            # materializing layouts on the native control and cold-auto paths.
++            native_only = self.config.mode == "force_native" or (self.config.mode == "auto" and not self.profile)
++            if native_only and not sampled and not self.config.verify_plan:
++                return
++            start = perf_counter_ns()
++            step = StepSnapshot(
++                self.step_id,
++                tuple(state.req_ids),
++                tuple(state.num_scheduled_tokens),
++                tuple(state.num_computed_prefill_tokens_np),
++                world_size,
++            )
++            decision = decide(
++                step,
++                self.config,
++                self.capacity,
++                self.top_k,
++                self.profile,
++                self.previous,
++                observe=sampled or self.config.verify_plan,
++            )
++            if decision is None:
++                return
++            if decision.plan.layout != "native":
++                self.pending = Pending(step, decision.plan, tuple(map(int, state.idx_mapping_np)))
++            if self.rank == 0:
++                elapsed = (perf_counter_ns() - start) // 1000
++                alpha = self.config.ema_alpha
++                self._ema_us = elapsed if not self._ema_us else self._ema_us + alpha * (elapsed - self._ema_us)
++                if sampled:
++                    log_sample(
++                        step,
++                        decision,
++                        self.top_k,
++                        self.runtime_key,
++                        self.config.pcp_layout,
++                        self.config.mode,
++                        self.previous,
++                        elapsed,
++                        self._ema_us,
++                    )
++        if self.config.verify_plan:
++            # The same collective for all ranks, including an empty/native
++            # decision. Local state slots are not global request identities.
++            signature = (self.step_id, self.runtime_key, self.previous, step, decision.plan if decision else None)
++            digest = hashlib.sha256(repr(signature).encode()).digest()
++            if self._agree is None or not self._agree(digest):
++                self.pending = None
++                raise RuntimeError("Dynamic PCP plans differ across ranks before dispatch")
++            if step is not None and decision is not None:
++                validate_plan(step, decision.plan)
++        if self._timer is not None and decision is not None and sampled:
++            self._timer.start(self.step_id, decision)
++
++    def finish_step(self, success: bool) -> None:
++        # An early return before partition must not publish a timing or let
++        # an abandoned decision override the next step's chunks.
++        self.pending = None
++        if self._timer is not None:
++            self._timer.finish(success and self._partitioned)
++        self._partitioned = False
++
++    def validate_dispatch(self, q: np.ndarray, prefill: np.ndarray) -> int:
++        assert self.pending is not None
++        step = self.pending.step
++        valid = (
++            self.step_id == step.step_id and np.array_equal(q, step.q) and prefill.shape == q.shape and np.all(prefill)
++        )
++        if not self._valid_on_all_ranks(bool(valid)):
++            self.pending = None
++            raise RuntimeError("Dynamic PCP dispatch differs from the frozen step")
++        return self.pending.plan.max_rows
++
++    def _valid_on_all_ranks(self, valid: bool) -> bool:
++        if self.config.verify_plan:
++            # All ranks have already agreed on the same non-native plan. A
++            # single stale input must stop its peers before they touch KV.
++            assert self._agree is not None
++            return self._agree(bytes([valid])) and valid
++        return valid
++
++    def validate_partition(self, batch, width: int, eager: bool) -> None:
++        if self.pending is None:
++            return
++        frozen = self.pending
++        step = frozen.step
++        mask = batch.prefill_runs_as_decode_np
++        shape = (len(step.q),)
++        invalid = (
++            not eager
++            or width != frozen.plan.max_rows
++            or self.step_id != step.step_id
++            or batch.num_reqs != len(step.q)
++            or tuple(batch.req_ids) != step.request_order
++            or batch.num_draft_tokens
++            or not batch.has_prefill
++            or batch.is_prefilling_np.shape != shape
++            or not np.all(batch.is_prefilling_np)
++            or (mask is not None and (mask.shape != shape or np.any(mask)))
++            or not np.array_equal(batch.num_scheduled_tokens, step.q)
++            or not np.array_equal(batch.num_computed_tokens_np, step.h)
++            or not np.array_equal(batch.num_computed_prefill_tokens_np, step.h)
++            or not np.array_equal(batch.idx_mapping_np, frozen.state_slots)
++            or batch.query_start_loc_np.shape != (len(step.q) + 1,)
++            or batch.query_start_loc_np[0] != 0
++            or not np.array_equal(np.diff(batch.query_start_loc_np), step.q)
++            or batch.num_tokens != sum(step.q)
++        )
++        if not self._valid_on_all_ranks(not invalid):
++            raise RuntimeError("Dynamic PCP batch differs from the plan committed at dispatch")
++
++    def finish_partition(self, success: bool) -> None:
++        self._partitioned = success
++        self.previous = self.pending.plan.layout if success and self.pending is not None else "native"
++        self.pending = None
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/calibration.py b/vllm_ascend/worker/v2/dynamic_cp/calibration.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..7ec6473895ab0c20e6e850b21d4b789415489a05
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/calibration.py
+@@ -0,0 +1,186 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Build and load paired whole-step timings for synchronous dynamic PCP.
++
++Use python -I calibration.py pairs.jsonl profile.json so that the sibling
++types.py does not shadow the Python standard library. Each JSON line pairs
++two runs from independently restored but equivalent snapshots, including the
++transition from the bucket's previous layout. The native_us column measures
++the configured PCP baseline, even for rotate.
++"""
++
++import argparse
++import hashlib
++import json
++from collections import defaultdict
++from collections.abc import Iterable, Mapping
++from dataclasses import asdict, dataclass
++from pathlib import Path
++from statistics import median_high, median_low
++from types import MappingProxyType
++
++_VERSION = 1
++_MIN_TRAIN = 5
++_MIN_VALIDATION = 10
++_PAIR_KEYS = {"runtime_key", "pcp_layout", "bucket", "native_us", "rs_us", "split", "p90_guard_passed"}
++_BUCKET_KEYS = {"native_us", "delta_us", "error_us", "samples", "validation_samples", "p90_guard_passed"}
++
++
++@dataclass(frozen=True)
++class Estimate:
++    native_us: int
++    delta_us: int
++    error_us: int
++    samples: int
++
++
++@dataclass(frozen=True)
++class Profile:
++    digest: str
++    estimates: Mapping[str, Estimate]
++
++    def lookup(self, bucket: str) -> Estimate | None:
++        return self.estimates.get(bucket)
++
++
++def _unique_object(pairs: list[tuple[str, object]]) -> dict:
++    data = dict(pairs)
++    if len(data) != len(pairs):
++        raise ValueError("Duplicate dynamic CP JSON key")
++    return data
++
++
++def _read_object(text: str, keys: set[str]) -> dict:
++    try:
++        data = json.loads(text, object_pairs_hook=_unique_object)
++    except RecursionError as exc:
++        raise ValueError("Dynamic CP JSON nesting too deep") from exc
++    if not isinstance(data, dict) or data.keys() != keys:
++        raise ValueError(f"Expected dynamic CP keys {sorted(keys)}")
++    return data
++
++
++def _name(value: object) -> bool:
++    return isinstance(value, str) and bool(value.strip())
++
++
++def _integer(value: object, minimum: int) -> bool:
++    return type(value) is int and value >= minimum
++
++
++def load_profile(path: str, runtime_key: str, pcp_layout: str) -> Profile:
++    """Validate once at startup. Any error invalidates the entire table."""
++    raw = _read_object(Path(path).read_text(encoding="utf-8"), {"version", "runtime_key", "pcp_layout", "buckets"})
++    if type(raw["version"]) is not int or raw["version"] != _VERSION:
++        raise ValueError("Unsupported dynamic CP profile version")
++    if not _name(runtime_key) or raw["runtime_key"] != runtime_key:
++        raise ValueError("Dynamic CP runtime mismatch")
++    if pcp_layout not in ("native", "rotate") or raw["pcp_layout"] != pcp_layout:
++        raise ValueError("Dynamic CP baseline mismatch")
++    if not isinstance(raw["buckets"], dict):
++        raise ValueError("Expected a dictionary of dynamic CP buckets")
++
++    estimates = {}
++    for bucket, row in raw["buckets"].items():
++        if not _name(bucket) or not isinstance(row, dict) or row.keys() != _BUCKET_KEYS:
++            raise ValueError("Invalid dynamic CP bucket")
++        if (
++            row["p90_guard_passed"] is not True
++            or not _integer(row["samples"], _MIN_TRAIN)
++            or not _integer(row["validation_samples"], _MIN_VALIDATION)
++            or not _integer(row["native_us"], 1)
++            or not _integer(row["error_us"], 0)
++            or type(row["delta_us"]) is not int
++            or row["delta_us"] >= row["native_us"]
++        ):
++            raise ValueError(f"Unsafe or invalid dynamic CP estimate for {bucket!r}")
++        estimates[bucket] = Estimate(row["native_us"], row["delta_us"], row["error_us"], row["samples"])
++    canonical = json.dumps(raw, sort_keys=True, separators=(",", ":")).encode()
++    return Profile(hashlib.sha256(canonical).hexdigest(), MappingProxyType(estimates))
++
++
++def _estimate(train: list[tuple[int, int]], validation: list[tuple[int, int]]) -> Estimate:
++    # Round ties conservatively, including when measured RS savings are negative.
++    native_us = median_high(native for native, _ in train)
++    delta_us = median_low(delta for _, delta in train)
++    errors = sorted(abs(delta - delta_us) for _, delta in validation)
++    # Nearest-rank P90, without interpolation or floating-point rounding.
++    p90 = errors[len(errors) - len(errors) // 10 - 1]
++    return Estimate(native_us, delta_us, p90, len(train))
++
++
++def _replay(validation: dict[str, list[tuple[int, int]]], buckets: dict, percent: int) -> dict:
++    selected = mistakes = lost = forgone = 0
++    for bucket, pairs in validation.items():
++        row = buckets.get(bucket)
++        if row and 100 * (row["delta_us"] - row["error_us"]) > percent * row["native_us"]:
++            selected += len(pairs)
++            mistakes += sum(delta < 0 for _, delta in pairs)
++            lost += sum(max(0, -delta) for _, delta in pairs)
++        else:
++            # Count missed gains even when the bucket failed the safety guard.
++            forgone += sum(max(0, delta) for _, delta in pairs)
++    return {"rs_selected": selected, "mischoices": mistakes, "loss_us": lost, "forgone_us": forgone}
++
++
++def calibrate(lines: Iterable[str]) -> tuple[dict, dict]:
++    """Return a versioned table and replay on the error-validation split."""
++    train: dict[str, list[tuple[int, int]]] = defaultdict(list)
++    validation: dict[str, list[tuple[int, int]]] = defaultdict(list)
++    unsafe: set[str] = set()
++    runtime_key = pcp_layout = ""
++    for number, line in enumerate(lines, 1):
++        row = _read_object(line, _PAIR_KEYS)
++        if number == 1:
++            runtime_key, pcp_layout = row["runtime_key"], row["pcp_layout"]
++        bucket = row["bucket"]
++        if (
++            not _name(runtime_key)
++            or row["runtime_key"] != runtime_key
++            or pcp_layout not in ("native", "rotate")
++            or row["pcp_layout"] != pcp_layout
++            or not _name(bucket)
++            or row["split"] not in ("train", "validation")
++            or type(row["p90_guard_passed"]) is not bool
++            or not _integer(row["native_us"], 1)
++            or not _integer(row["rs_us"], 1)
++        ):
++            raise ValueError(f"Invalid or mismatched timing pair on line {number}")
++        if not row["p90_guard_passed"]:
++            unsafe.add(bucket)
++        split = train if row["split"] == "train" else validation
++        split[bucket].append((row["native_us"], row["native_us"] - row["rs_us"]))
++    if not runtime_key:
++        raise ValueError("No paired measurements")
++
++    buckets = {}
++    for bucket, pairs in train.items():
++        held_out = validation.get(bucket, [])
++        if bucket in unsafe or len(pairs) < _MIN_TRAIN or len(held_out) < _MIN_VALIDATION:
++            continue
++        estimate = _estimate(pairs, held_out)
++        buckets[bucket] = {**asdict(estimate), "validation_samples": len(held_out), "p90_guard_passed": True}
++    table = {"version": _VERSION, "runtime_key": runtime_key, "pcp_layout": pcp_layout, "buckets": buckets}
++    report = {
++        "covered_buckets": len(buckets),
++        "excluded_buckets": len(train.keys() | validation.keys()) - len(buckets),
++        "validation_pairs": sum(map(len, validation.values())),
++        "validation_replay": {f"{p}%": _replay(validation, buckets, p) for p in (0, 1, 3)},
++    }
++    return table, report
++
++
++if __name__ == "__main__":
++    parser = argparse.ArgumentParser(description=__doc__)
++    parser.add_argument("pairs", type=Path, help="Paired training and validation measurements in JSON Lines format")
++    parser.add_argument("output", type=Path, help="New JSON profile path")
++    args = parser.parse_args()
++    try:
++        with args.pairs.open(encoding="utf-8") as source:
++            profile, summary = calibrate(source)
++        with args.output.open("x", encoding="utf-8") as output:
++            json.dump(profile, output, sort_keys=True, indent=2)
++            output.write("\n")
++        print(json.dumps(summary, sort_keys=True, indent=2))
++    except (OSError, ValueError) as error:
++        parser.error(str(error))
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/config.py b/vllm_ascend/worker/v2/dynamic_cp/config.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..637d821ea9303d2fb0f7e9fcb21457a6924bbfd9
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/config.py
+@@ -0,0 +1,26 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++
++from typing import Literal
++
++from pydantic import ConfigDict, Field
++
++from vllm_ascend.config_utils import config
++
++
++@config(config=ConfigDict(frozen=True, extra="forbid"))
++class DynamicCPConfig:
++    """Experimental, synchronous PCP layouts. The engine never explores online."""
++
++    mode: Literal["off", "shadow", "force_native", "force_rotate", "force_rs", "auto"] = "off"
++    pcp_layout: Literal["native", "rotate"] = "native"
++    rs_sync: Literal["existing"] = "existing"
++    policy: Literal["paired_delta"] = "paired_delta"
++    profile_path: str | None = Field(default=None, min_length=1)
++    max_rank_rows: int | None = Field(default=None, strict=True, ge=1)
++    verify_plan: bool = Field(default=False, strict=True)
++    sample_every_steps: int = Field(default=32, strict=True, ge=1)
++    sample_device_time: bool = Field(default=False, strict=True)
++    min_saving_ratio: float = Field(default=0.03, strict=True, ge=0, lt=1, allow_inf_nan=False)
++    exploration_rate: float = Field(default=0.0, strict=True, ge=0, le=0)
++    ema_alpha: float = Field(default=0.05, strict=True, gt=0, le=1, allow_inf_nan=False)
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/layout.py b/vllm_ascend/worker/v2/dynamic_cp/layout.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..9ef80dff472d5efbe3ff7b8521eb39b9d6e6e0a4
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/layout.py
+@@ -0,0 +1,116 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Host-only PCP layout generation for DCP=1, pure-prefill batches."""
++
++from itertools import accumulate
++from operator import index
++
++from .types import Chunk, Plan, RankFeatures, StepSnapshot
++
++
++def _scan_pairs(length: int, history: int) -> int:
++    """Number of visible causal pairs, including the token itself."""
++    return length * history + length * (length + 1) // 2
++
++
++def native_peak(step: StepSnapshot) -> int:
++    """Get the native row bound in O(requests + ranks) without building chunks."""
++    count = 2 * step.world_size
++    # Each query adds 'size' to a prefix of the unfolded chunk positions,
++    # followed by at most one shorter chunk. Accumulate their differences
++    # before folding the second half back onto the first.
++    changes = [0] * (count + 1)
++    for q in step.q:
++        if q:
++            size = (q + count - 1) // count
++            full, rest = divmod(q, size)
++            changes[0] += size
++            changes[full] -= size - rest
++            if rest:
++                changes[full + 1] -= rest
++    rows = list(accumulate(changes))
++    return max(rows[r] + rows[count - 1 - r] for r in range(step.world_size))
++
++
++def _request_shards(step: StepSnapshot, ranks: list[list[Chunk]]) -> None:
++    # Uncalibrated LPT: prioritize Q, then full indexer scans. Equal jobs
++    # follow global row order and equal loads go to the lowest rank.
++    jobs = [(-q, -_scan_pairs(q, step.h[row]), row) for row, q in enumerate(step.q) if q]
++    jobs.sort()
++    loads = [(0, 0)] * step.world_size
++    for neg_q, neg_scan, row in jobs:
++        owner = min(range(step.world_size), key=loads.__getitem__)
++        rows, scans = loads[owner]
++        loads[owner] = (rows - neg_q, scans - neg_scan)
++        ranks[owner].append((row, 0, -neg_q))
++    for chunks in ranks:
++        chunks.sort()
++
++
++def build_plan(step: StepSnapshot, layout: str) -> Plan:
++    """Materialize rank chunks once, in request and within-query order."""
++    width = step.world_size
++    ranks: list[list[Chunk]] = [[] for _ in range(width)]
++    if layout == "rs":
++        _request_shards(step, ranks)
++    elif layout in ("native", "rotate"):
++        num_chunks = 2 * width
++        shift = 0
++        for row, q in enumerate(step.q):
++            if not q:
++                continue
++            size = (q + num_chunks - 1) // num_chunks
++            # Fold the second half back onto the first. Both halves of a
++            # mirrored pair move together and keep their original offsets.
++            for part, offset in enumerate(range(0, q, size)):
++                virtual = part if part < width else num_chunks - 1 - part
++                rank = (virtual + shift) % width
++                length = size if offset + size <= q else q - offset
++                ranks[rank].append((row, offset, length))
++            if layout == "rotate":
++                shift += 1
++    else:
++        raise ValueError(f"unknown PCP layout: {layout!r}")
++    return Plan(layout, tuple(tuple(chunks) for chunks in ranks))
++
++
++def features(step: StepSnapshot, plan: Plan, top_k: int) -> tuple[RankFeatures, ...]:
++    """Count full scans and top-k selected pairs separately for each rank."""
++    top_k = index(top_k)
++    if top_k <= 0:
++        raise ValueError("top_k must be positive")
++    result = []
++    for rows, chunks in zip(plan.rank_real_rows, plan.chunks_by_rank):
++        scans = selected = longest = 0
++        for row, offset, length in chunks:
++            history = step.h[row] + offset
++            pairs = _scan_pairs(length, history)
++            scans += pairs
++            if history >= top_k:
++                selected += length * top_k
++            elif history + length <= top_k:
++                selected += pairs
++            else:
++                # The last 'excess' query rows lose 1, 2, ... visible
++                # positions to the top-k cap.
++                excess = history + length - top_k
++                selected += pairs - excess * (excess + 1) // 2
++            if length > longest:
++                longest = length
++        result.append(RankFeatures(rows, len(chunks), longest, scans, selected))
++    return tuple(result)
++
++
++def validate_plan(step: StepSnapshot, plan: Plan) -> None:
++    """Check exact query coverage and owner semantics in debug/replay runs."""
++    if len(plan.chunks_by_rank) != step.world_size:
++        raise ValueError("PCP plan has the wrong number of ranks")
++    ends = [0] * len(step.q)
++    for row, offset, length in sorted(chunk for chunks in plan.chunks_by_rank for chunk in chunks):
++        if not 0 <= row < len(step.q) or offset != ends[row] or length <= 0:
++            raise ValueError("invalid, overlapping or non-contiguous PCP chunk")
++        if plan.layout == "rs" and length != step.q[row]:
++            raise ValueError("RS must assign an entire query to one owner")
++        ends[row] += length
++    if tuple(ends) != step.q:
++        raise ValueError("PCP chunks do not cover the scheduled queries")
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/model_spec.py b/vllm_ascend/worker/v2/dynamic_cp/model_spec.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6d260e660b4b4343bdd5f20506321018348253a2
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/model_spec.py
+@@ -0,0 +1,346 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Resolve dynamic PCP eligibility once after binding the real MRV2 caches."""
++
++import hashlib
++import json
++from dataclasses import asdict
++from importlib.metadata import PackageNotFoundError, version
++
++from vllm.logger import logger
++
++from .adapter import DynamicCP
++from .calibration import load_profile
++from .policy import Capacity
++from .telemetry import StreamTimer
++
++
++def unsupported_reason(vc) -> str | None:
++    pc = vc.parallel_config
++    if (
++        pc.prefill_context_parallel_size,
++        pc.data_parallel_size,
++        pc.tensor_parallel_size,
++        pc.pipeline_parallel_size,
++        pc.decode_context_parallel_size,
++    ) != (8, 1, 1, 1, 1):
++        return "requires PCP8 and DP=TP=PP=DCP=1"
++    if pc.nnodes != 1 or pc.use_ubatching:
++        return "multi-node or microbatched execution"
++    model = vc.model_config
++    if not model.enforce_eager or vc.speculative_config is not None or vc.kv_transfer_config is not None:
++        return "requires eager execution without speculation or KV transfer"
++    if getattr(vc, "lora_config", None) is not None:
++        return "LoRA request mappings are unverified"
++    if getattr(model, "enable_prompt_embeds", False):
++        return "prompt embedding placement is unverified"
++    if model.runner_type != "generate" or model.is_multimodal_model or model.is_encoder_decoder or model.is_hybrid:
++        return "requires a text-only, non-hybrid decoder"
++    if vc.attention_config.hisparse_config is not None or getattr(model.hf_text_config, "sliding_window", None):
++        return "sparse offload or sliding-window attention"
++    return None
++
++
++def _projection_method(layer) -> str | None:
++    # The Ascend wrapper can dispatch different quantization recipes for
++    # different projections even with the same model-level quantization name.
++    method = getattr(layer, "quant_method", None)
++    if method is None:
++        return None
++    cls = type(getattr(method, "quant_method", method))
++    return f"{cls.__module__}.{cls.__qualname__}"
++
++
++def _cache_identity(group) -> tuple:
++    spec = group.kv_cache_spec
++    return (
++        group.backend.__name__,
++        tuple(sorted(group.layer_names)),
++        spec.block_size,
++        group.kernel_block_size or spec.block_size,
++        getattr(group, "kernel_block_stride", 0),
++        str(spec.dtype),
++        spec.head_size,
++        spec.num_kv_heads,
++        getattr(spec, "scale_dim", 0),
++        str(getattr(spec, "scale_dtype", None)),
++        getattr(spec, "contiguous_cache_components", None),
++        getattr(spec, "mla_cache_layout", None),
++        getattr(spec, "cache_sparse_sfa_c8", False),
++        getattr(spec, "cache_sparse_sfa_turboquant", False),
++        getattr(spec, "cache_sparse_li_c8", False),
++        getattr(spec, "cache_sparse_li_c4", False),
++    )
++
++
++def _sfa_layer_path(impl, index_backend, top_k: int, active_indexers: set[str]) -> tuple:
++    # A layer reusing top-k still runs sparse attention but has no independent
++    # Indexer scan. Its main KV must remain independently writable.
++    if getattr(impl, "kv_sharing_target_layer_name", None):
++        raise ValueError("cross-layer KV sharing is unsupported")
++    index = None
++    if not impl.skip_topk:
++        indexer = getattr(impl.indexer, "impl", None)
++        if type(indexer) is not index_backend or indexer.topk_tokens != top_k:
++            raise ValueError("indexer backend or effective top-k differs from the model")
++        prefix = indexer.k_cache.prefix
++        if prefix in active_indexers or not getattr(indexer.k_cache, "cache_enabled", True):
++            raise ValueError("shared or disabled Indexer cache")
++        active_indexers.add(prefix)
++        index = (
++            prefix,
++            indexer.n_head,
++            indexer.head_dim,
++            getattr(indexer, "qk_rope_head_dim", None),
++            indexer.enable_sparse_li_c8,
++            indexer.enable_sparse_li_c4,
++            indexer.num_cache_tensors,
++            _projection_method(getattr(indexer, "wq_b", None)),
++        )
++    return (
++        impl.num_heads,
++        getattr(impl, "q_lora_rank", None),
++        impl.kv_lora_rank,
++        getattr(impl, "qk_nope_head_dim", None),
++        impl.qk_rope_head_dim,
++        getattr(impl, "v_head_dim", None),
++        impl.uses_packed_sfa_main_cache,
++        getattr(impl, "use_glm_int8_qsfa", False),
++        str(getattr(impl, "c8_cache_dtype", None)),
++        str(impl.preprocess_type),
++        getattr(impl._parallel_o_proj, "enabled", False),
++        _projection_method(getattr(impl, "q_proj", None)),
++        _projection_method(getattr(impl, "o_proj", None)),
++        index,
++    )
++
++
++def _sfa_spec(runner, sfa_backend, index_backend, sfa_impl) -> dict:
++    vc = runner.vllm_config
++    model = vc.model_config
++    config = runner.ascend_config
++    # Bind only to fully replicated caches. KVPP installs its runtime hooks
++    # later in initialize_kv_cache, so inspect its resolved config here.
++    if getattr(getattr(config, "kvpp_config", None), "size", 1) != 1:
++        raise ValueError("KVPP layer ownership is unsupported")
++    if getattr(getattr(config, "sparse_kv_offload_config", None), "enabled", False):
++        raise ValueError("sparse KV offload is unsupported")
++    if getattr(runner, "shared_kv_cache_layers", None):
++        raise ValueError("cross-layer KV sharing is unsupported")
++    top_k = getattr(model.hf_text_config, "index_topk", None)
++    if type(top_k) is not int or top_k <= 0:
++        raise ValueError("missing positive index_topk")
++    topk_rows = vc.scheduler_config.max_num_batched_tokens
++    layers = vc.compilation_config.static_forward_context
++    caches = []
++    paths = {}
++    index_caches: set[str] = set()
++    active_indexers: set[str] = set()
++    for groups in runner.attn_groups:
++        for group in groups:
++            backend = group.backend
++            if backend not in (sfa_backend, index_backend):
++                raise ValueError("unverified attention backend")
++            caches.append(_cache_identity(group))
++            if any(getattr(layers.get(name), "kv_sharing_target_layer_name", None) for name in group.layer_names):
++                raise ValueError("cross-layer KV sharing is unsupported")
++            if backend is index_backend:
++                # Missing builder limits would otherwise silently drop the
++                # Indexer's independent RoPE, segment and gathered K/scale caps.
++                limits = ("_rope_capacity", "_max_num_reqs", "_slot_capacity")
++                if not group.metadata_builders or any(
++                    getattr(builder, key, 0) <= 0 for builder in group.metadata_builders for key in limits
++                ):
++                    raise ValueError("missing Indexer metadata capacity")
++                index_caches.update(group.layer_names)
++                continue
++            for name in group.layer_names:
++                impl = getattr(layers.get(name), "impl", None)
++                if type(impl) is not sfa_impl or not impl.use_pcp or impl.supports_dense_mha_prefill:
++                    raise ValueError("unverified SFA execution path")
++                # Reused selections are indexed by padded local rows, including
++                # rows owned by other requests after a layout change.
++                buffer = getattr(impl, "topk_indices_buffer", None)
++                if buffer is not None:
++                    if buffer.ndim not in (2, 3) or buffer.shape[-1] != top_k or buffer.shape[0] <= 0:
++                        raise ValueError("invalid shared top-k buffer shape")
++                    topk_rows = min(topk_rows, buffer.shape[0])
++                elif impl.skip_topk:
++                    raise ValueError("missing shared top-k buffer")
++                paths[name] = _sfa_layer_path(impl, index_backend, top_k, active_indexers)
++    if not active_indexers or active_indexers != index_caches:
++        raise ValueError("missing or mismatched SFA and Indexer cache groups")
++    return {
++        "top_k": top_k,
++        "topk_rows": topk_rows,
++        "layers": paths,
++        "caches": sorted(caches, key=repr),
++        "model": model.architecture,
++        "revision": getattr(model, "revision", None),
++        "dtype": str(model.dtype),
++        "quantization": model.quantization,
++        "cache_dtype": getattr(getattr(vc, "cache_config", None), "cache_dtype", None),
++        "indexer_kv_dtype": vc.attention_config.indexer_kv_dtype,
++        "o_sharding": config.enable_pcp_o_proj_weight_sharding,
++        "ep": vc.parallel_config.enable_expert_parallel,
++        "eplb": getattr(vc.parallel_config, "enable_eplb", False),
++        "moe_backend": str(getattr(getattr(vc, "kernel_config", None), "moe_backend", None)),
++        "pcp_shard_decode_requests": getattr(vc.parallel_config, "pcp_shard_decode_requests", None),
++        "fused_mc2": config.enable_fused_mc2,
++        # AscendConfig normalizes fused MC2 modes 1, 2 and 3 to the same
++        # switch. Their effective kernels and shared-expert schedules differ.
++        "execution": {
++            key: getattr(config, key, None)
++            for key in (
++                "enable_pcp_embedding_lmhead_weight_sharding",
++                "enable_prefill_mc2",
++                "_megamoe_supported",
++                "megamoe_shared_expert_fusion",
++                "mc2_comm_alg",
++                "mega_moe_max_tokens",
++                "combine_quant_mode",
++                "multistream_overlap_shared_expert",
++                "weight_nz_mode",
++                "fp8_mode",
++            )
++        },
++        "hidden": model.hf_text_config.hidden_size,
++        "max_model_len": model.max_model_len,
++        "experts": getattr(model.hf_text_config, "n_routed_experts", None),
++        "moe_intermediate_size": getattr(model.hf_text_config, "moe_intermediate_size", None),
++        "experts_per_token": getattr(model.hf_text_config, "num_experts_per_tok", None),
++    }
++
++
++def _capacity(runner, manager, profile_rows: int) -> Capacity:
++    tables = manager._local_block_tables
++    slots = manager._gathered_kv_slot_mappings
++    global_slots = manager._global_batch_slot_mappings
++    if not tables or slots is None or global_slots is None:
++        raise ValueError("missing PCP block tables or slot mappings")
++    # Restore indices and global slots cover only the scheduled rows. The
++    # gathered buffers also include padding in every rank's local stride.
++    budget = runner.vllm_config.scheduler_config.max_num_batched_tokens
++    global_rows = min(
++        budget,
++        runner.input_buffers.max_num_tokens,
++        global_slots.shape[1],
++        manager._hidden_restore_idx_buffer.shape[0],
++    )
++    segment_caps = [manager.input_buffers.max_num_reqs, *(table.shape[0] for table in tables)]
++    row_caps = [profile_rows, manager.input_buffers.max_num_tokens, runner.input_buffers.max_num_tokens]
++    gather_caps = [slots.shape[1]]
++    config = runner.ascend_config
++    if config.enable_fused_mc2 and runner.vllm_config.parallel_config.enable_expert_parallel:
++        # Only a worker with initialized EP groups can resolve MegaMoE.
++        from vllm_ascend.ascend_forward_context import get_mc2_tokens_capacity, use_cann_megamoe
++
++        if use_cann_megamoe(runner.vllm_config):
++            # CANN MegaMoE uses fixed symmetric buffers across the EP group.
++            # With TP=DP=PP=1, this group spans exactly the PCP ranks.
++            send_rows = get_mc2_tokens_capacity()
++            if not send_rows:
++                raise ValueError("missing MegaMoE token capacity")
++            row_caps.append(send_rows)
++            if config.mega_moe_max_tokens:
++                # The explicit receive cap is in routed assignments. In the
++                # worst case all selected experts can be on a single rank.
++                fanout = getattr(runner.model_config.hf_text_config, "num_experts_per_tok", None)
++                if type(fanout) is not int or fanout <= 0:
++                    raise ValueError("unknown MegaMoE routing fanout")
++                gather_caps.append(config.mega_moe_max_tokens // fanout)
++    for groups in runner.attn_groups:
++        for group in groups:
++            if group.kernel_block_table is not None:
++                segment_caps.append(group.kernel_block_table.shape[1])
++            for builder in group.metadata_builders:
++                if hasattr(builder, "_rope_capacity"):
++                    row_caps.append(builder._rope_capacity)
++                    segment_caps.append(builder._max_num_reqs)
++                    gather_caps.append(builder._slot_capacity)
++    # Native SFA has no dense prefill workspace. The Indexer reserves
++    # separate buffers for local RoPE and gathered PCP slot mappings.
++    rows = min(budget, *row_caps)
++    gather = min(budget * manager.pcp_world_size, *gather_caps)
++    if manager._moe_is_padding is not None:
++        gather = min(gather, manager._moe_is_padding.shape[0])
++    return Capacity(
++        rows, min(segment_caps), gather, min(rows, runner.model_config.max_model_len), max_global_rows=global_rows
++    )
++
++
++def _runtime_key(spec: dict, capacity: Capacity, device: str, software: tuple, budget: tuple) -> str:
++    description = ("sfa-pcp8-sync-q-scan-lpt-v2", spec, asdict(capacity), device, software, budget)
++    return hashlib.sha256(json.dumps(description, sort_keys=True).encode()).hexdigest()
++
++
++def create_dynamic_cp(runner, manager) -> DynamicCP | None:
++    """Compare startup fingerprints on the existing PCP CPU group, never the NPU."""
++    # Workers only: do not initialize an NPU runtime when loading configuration.
++    import torch
++    import torch_npu
++    import vllm
++    from vllm.distributed.parallel_state import get_node_count, get_pcp_group
++
++    from vllm_ascend.attention.indexer import AscendSFAIndexerBackend
++    from vllm_ascend.attention.sfa_v1 import AscendSFABackend, AscendSFAImpl
++    from vllm_ascend.device.hardware_profile import DeviceAdaptorFamily, get_current_hardware_profile
++    from vllm_ascend.utils import get_pcp_profile_num_tokens
++
++    config = runner.ascend_config.dynamic_cp
++    vc = runner.vllm_config
++    group = get_pcp_group()
++
++    def agree(digest: bytes) -> bool:
++        peers: list[bytes | None] = [None] * group.world_size
++        torch.distributed.all_gather_object(peers, digest, group=group.cpu_group)
++        return all(peer == digest for peer in peers)
++
++    runtime_key = ""
++    profile = None
++    try:
++        reason = unsupported_reason(vc)
++        if reason:
++            raise ValueError(reason)
++        if (
++            group.world_size != manager.pcp_world_size
++            or group.world_size != vc.parallel_config.prefill_context_parallel_size
++            or get_node_count() != 1
++            or manager.dcp_world_size != 1
++        ):
++            raise ValueError("unsupported physical process group")
++        if get_current_hardware_profile().device_adaptor_family != DeviceAdaptorFamily.FP8_OPTIMIZED:
++            raise ValueError("requires the Ascend 950 hardware profile")
++        spec = _sfa_spec(runner, AscendSFABackend, AscendSFAIndexerBackend, AscendSFAImpl)
++        budget = (runner.max_num_tokens, runner.max_num_reqs)
++        profile_rows = get_pcp_profile_num_tokens(vc, *budget)
++        capacity = _capacity(runner, manager, min(profile_rows, spec["topk_rows"]))
++        software = (vllm.__version__, version("vllm-ascend"), torch.__version__, torch_npu.__version__)
++        device = f"{torch.npu.get_device_name(runner.device.index)}:{torch_npu.npu.get_soc_version()}"
++        runtime_key = _runtime_key(spec, capacity, device, software, budget)
++    except (AttributeError, LookupError, TypeError, ValueError, PackageNotFoundError, RuntimeError) as error:
++        logger.warning("Dynamic PCP cannot verify runtime, using native: %s", error)
++    if runtime_key and config.profile_path is not None:
++        try:
++            profile = load_profile(config.profile_path, runtime_key, config.pcp_layout)
++        except (ValueError, OSError) as error:
++            logger.warning("Ignoring dynamic PCP profile: %s", error)
++
++    # Every worker participates even after a local table or capability failure.
++    fingerprint = (runtime_key, asdict(config), profile.digest if profile else None)
++    digest = hashlib.sha256(json.dumps(fingerprint, sort_keys=True).encode()).digest()
++    if not agree(digest) or not runtime_key:
++        logger.warning_once("Dynamic PCP disabled: unsupported or inconsistent PCP group")
++        return None
++    if manager.pcp_rank == 0:
++        logger.info(
++            "Dynamic PCP mode=%s runtime_key=%s capacity=%s profile=%s",
++            config.mode,
++            runtime_key,
++            capacity,
++            profile.digest if profile else "none",
++        )
++    timer = None
++    if config.sample_device_time and manager.pcp_rank == 0:
++        timer = StreamTimer(torch.npu.Event, config.ema_alpha, runtime_key)
++    return DynamicCP(config, capacity, runtime_key, spec["top_k"], manager.pcp_rank, profile, agree, timer)
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/policy.py b/vllm_ascend/worker/v2/dynamic_cp/policy.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..3366ac0e22719197eaf65d6b55be97c4d662ad99
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/policy.py
+@@ -0,0 +1,132 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Pure CPU choice of a single layout for an already scheduled prefill step."""
++
++import hashlib
++import json
++from dataclasses import dataclass
++from fractions import Fraction
++
++from .calibration import Estimate, Profile
++from .config import DynamicCPConfig
++from .layout import build_plan, features, native_peak
++from .types import Plan, StepSnapshot
++
++
++@dataclass(frozen=True, slots=True)
++class Capacity:
++    max_rows: int
++    max_segments: int
++    max_gather_rows: int
++    max_segment_len: int
++    max_global_rows: int | None = None
++
++    def rejection(self, candidate: Plan, native_rows: int, limit: int | None) -> str | None:
++        if not all(candidate.rank_real_rows):
++            return "empty_rank"
++        if candidate.max_rows > min(native_rows, self.max_rows, limit or self.max_rows):
++            return "rank_rows"
++        if self.max_global_rows is not None and sum(candidate.rank_real_rows) > self.max_global_rows:
++            return "global_rows"
++        if candidate.max_segments > self.max_segments:
++            return "block_table_rows"
++        if candidate.max_rows * len(candidate.rank_real_rows) > self.max_gather_rows:
++            return "gather_rows"
++        if candidate.max_segment_len > self.max_segment_len:
++            return "segment_length"
++        return None
++
++
++@dataclass(frozen=True, slots=True)
++class Decision:
++    plan: Plan
++    native: Plan | None
++    alternative: Plan | None
++    reason: str
++    bucket: str
++    estimate: Estimate | None = None
++    rotated_baseline: Plan | None = None
++    would_choose: str | None = None
++
++
++def bucket_key(step: StepSnapshot, previous: str) -> str:
++    # Exact shape buckets deliberately do not extrapolate from one balanced
++    # trace to a different history distribution. The allocator and top-k are
++    # versioned in the runtime key. No request identifier enters the table.
++    shape = json.dumps((step.q, step.h), separators=(",", ":")).encode()
++    return previous + "-" + hashlib.sha256(shape).hexdigest()
++
++
++def _benefits_from_rotation(step: StepSnapshot, native: Plan, rotate: Plan, top_k: int) -> bool:
++    if rotate.max_rows >= native.max_rows or rotate.max_segments > native.max_segments:
++        return False
++    if len(set(step.h)) == 1 and len(set(step.q)) == 1:
++        return True
++    # With different histories a narrower rank may still scan more keys.
++    before = features(step, native, top_k)
++    after = features(step, rotate, top_k)
++    return max(r.scan_pairs for r in after) <= max(r.scan_pairs for r in before) and max(
++        r.sparse_pairs for r in after
++    ) <= max(r.sparse_pairs for r in before)
++
++
++def decide(
++    step: StepSnapshot,
++    config: DynamicCPConfig,
++    capacity: Capacity,
++    top_k: int,
++    profile: Profile | None,
++    previous: str,
++    *,
++    observe: bool = True,
++) -> Decision | None:
++    """Return None for an unsampled, known-native step to skip layout construction."""
++    mode = config.mode
++    bucket = bucket_key(step, previous) if observe or mode == "auto" else ""
++    estimate = profile.lookup(bucket) if profile and mode in ("shadow", "auto") else None
++    use_rs = False
++    if estimate is not None:
++        # Measurements include transitions. A tie stays on the PCP baseline.
++        threshold = Fraction(str(config.min_saving_ratio))
++        use_rs = (
++            estimate.delta_us - estimate.error_us
++        ) * threshold.denominator > estimate.native_us * threshold.numerator
++    if mode == "auto" and not observe and (estimate is None or (not use_rs and config.pcp_layout == "native")):
++        return None
++
++    # On a production RS hit the native layout is needed only as a capacity
++    # bound. The parent manager constructs native chunks itself on fallback.
++    if not observe and (mode == "force_rs" or (mode == "auto" and config.pcp_layout == "native")):
++        rs = build_plan(step, "rs")
++        if capacity.rejection(rs, native_peak(step), config.max_rank_rows):
++            return None
++        return Decision(rs, None, rs, "saving" if use_rs else mode, bucket, estimate)
++
++    native = build_plan(step, "native")
++    if mode in ("off", "force_native"):
++        return Decision(native, native, None, mode, bucket)
++    if mode == "auto" and profile is None:
++        return Decision(native, native, None, "no_profile", bucket)
++
++    rotate = None
++    if mode == "force_rotate" or (mode in ("auto", "shadow") and config.pcp_layout == "rotate"):
++        rotate = build_plan(step, "rotate")
++        reason = capacity.rejection(rotate, native.max_rows, config.max_rank_rows)
++        if reason or not _benefits_from_rotation(step, native, rotate, top_k):
++            return Decision(native, native, rotate, reason or "no_rotation_gain", bucket)
++        if mode == "force_rotate":
++            return Decision(rotate, native, rotate, mode, bucket)
++
++    rs = build_plan(step, "rs")
++    reason = capacity.rejection(rs, native.max_rows, config.max_rank_rows)
++    if reason:
++        return Decision(native, native, rs, reason, bucket, rotated_baseline=rotate)
++    if mode == "force_rs":
++        return Decision(rs, native, rs, mode, bucket)
++
++    if estimate is None:
++        return Decision(native, native, rs, "uncovered" if profile else "no_profile", bucket, rotated_baseline=rotate)
++
++    selected = rs if use_rs else (rotate or native)
++    plan = native if mode == "shadow" else selected
++    return Decision(plan, native, rs, "saving" if use_rs else "margin", bucket, estimate, rotate, selected.layout)
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/telemetry.py b/vllm_ascend/worker/v2/dynamic_cp/telemetry.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..6a854bd7f508a4996da759395ba011b9cf544b2c
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/telemetry.py
+@@ -0,0 +1,124 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Sample anonymized host plans. Never synchronize a device to collect timing."""
++
++import json
++from collections import deque
++from collections.abc import Callable
++from dataclasses import asdict
++from typing import Any
++
++from vllm.logger import logger
++
++from .layout import features
++from .policy import Decision
++from .types import Plan, StepSnapshot
++
++
++class StreamTimer:
++    """Optional rank-zero diagnostics. Never wait for an unfinished event.
++
++    A stream interval is not an end-to-end paired step measurement. It may
++    include host gaps and excludes work after the runner returns. Keep it
++    out of the policy and of profile training.
++    """
++
++    def __init__(self, event_factory: Callable[..., Any], alpha: float, runtime_key: str) -> None:
++        self._event = event_factory
++        self._alpha = alpha
++        self._runtime_key = runtime_key
++        self._active: tuple[Any, dict] | None = None
++        self._pending: deque[tuple[Any, Any, dict]] = deque()
++        self._ema: dict[tuple[str, str], float] = {}
++
++    def start(self, step_id: int, decision: Decision) -> None:
++        # A busy device may run many steps behind the host. Drop diagnostics
++        # rather than queuing an unbounded number of events.
++        if len(self._pending) >= 4:
++            return
++        start = self._event(enable_timing=True)
++        start.record()
++        self._active = (
++            start,
++            {
++                "step_id": step_id,
++                "runtime_key": self._runtime_key,
++                "bucket": decision.bucket,
++                "choice": decision.plan.layout,
++                "covered": decision.estimate is not None,
++            },
++        )
++
++    def finish(self, success: bool) -> None:
++        active, self._active = self._active, None
++        if not success:
++            return
++        if active is not None:
++            start, record = active
++            end = self._event(enable_timing=True)
++            end.record()
++            self._pending.append((start, end, record))
++        while self._pending and self._pending[0][1].query():
++            start, end, record = self._pending.popleft()
++            elapsed = round(start.elapsed_time(end) * 1000)
++            record["forward_stream_us"] = elapsed
++            # Only calibrated buckets have a bounded, deployment-wide set of
++            # keys. Never infer the counterfactual cost of the other layout.
++            if record["covered"]:
++                key = (record["bucket"], record["choice"])
++                previous = self._ema.get(key, elapsed)
++                self._ema[key] = previous + self._alpha * (elapsed - previous)
++                record["forward_stream_ema_us"] = round(self._ema[key])
++            logger.info("dynamic_cp_timing %s", json.dumps(record, separators=(",", ":")))
++
++
++def log_sample(
++    step: StepSnapshot,
++    decision: Decision,
++    top_k: int,
++    runtime_key: str,
++    pcp_layout: str,
++    mode: str,
++    previous: str,
++    plan_us: int,
++    ema_us: float,
++) -> None:
++    def describe(plan: Plan) -> dict:
++        ranks = features(step, plan, top_k)
++        return {
++            "layout": plan.layout,
++            "rows": plan.rank_real_rows,
++            "max_rows": plan.max_rows,
++            "segments": [r.segments for r in ranks],
++            "segment_lengths_max": [r.max_segment_len for r in ranks],
++            "max_segments": plan.max_segments,
++            "max_segment_len": plan.max_segment_len,
++            "padding": plan.padding_rows,
++            "scan_pairs": [r.scan_pairs for r in ranks],
++            "sparse_pairs": [r.sparse_pairs for r in ranks],
++        }
++
++    assert decision.native is not None  # Sampled plans always materialize the reference.
++    record = {
++        "step_id": step.step_id,
++        "runtime_key": runtime_key,
++        "pcp_layout": pcp_layout,
++        "bucket": decision.bucket,
++        "mode": mode,
++        "previous": previous,
++        "num_reqs": len(step.q),
++        "sum_q": sum(step.q),
++        "max_h": max(step.h),
++        "q": step.q,
++        "h": step.h,
++        "native": describe(decision.native),
++        "rotated_baseline": describe(decision.rotated_baseline) if decision.rotated_baseline else None,
++        "alternative": describe(decision.alternative) if decision.alternative else None,
++        "choice": decision.plan.layout,
++        "would_choose": decision.would_choose,
++        "reason": decision.reason,
++        "plan_us": plan_us,
++        "plan_ema_us": round(ema_us),
++        "estimate": asdict(decision.estimate) if decision.estimate else None,
++    }
++    logger.info("dynamic_cp %s", json.dumps(record, separators=(",", ":")))
+diff --git a/vllm_ascend/worker/v2/dynamic_cp/types.py b/vllm_ascend/worker/v2/dynamic_cp/types.py
+new file mode 100644
+index 0000000000000000000000000000000000000000..f95f0721c2890ce8d8689218ee10753c140689f2
+--- /dev/null
++++ b/vllm_ascend/worker/v2/dynamic_cp/types.py
+@@ -0,0 +1,76 @@
++# SPDX-License-Identifier: Apache-2.0
++# SPDX-FileCopyrightText: Copyright contributors to the vLLM Ascend project
++"""Immutable, CPU-only inputs and outputs for a single pure-prefill step."""
++
++from dataclasses import dataclass, field
++from operator import index
++
++# Final global request row, offset within the scheduled query, real token count.
++Chunk = tuple[int, int, int]
++
++
++@dataclass(frozen=True, slots=True)
++class StepSnapshot:
++    step_id: int
++    request_order: tuple[str, ...]
++    q: tuple[int, ...]
++    h: tuple[int, ...]
++    world_size: int
++
++    def __post_init__(self) -> None:
++        # Detach from reusable CPU buffers. Python integers also prevent int32
++        # overflow when accumulating scan counts for long prefixes.
++        object.__setattr__(self, "request_order", tuple(self.request_order))
++        object.__setattr__(self, "q", tuple(map(index, self.q)))
++        object.__setattr__(self, "h", tuple(map(index, self.h)))
++        object.__setattr__(self, "world_size", index(self.world_size))
++        if self.world_size <= 0:
++            raise ValueError("PCP world size must be positive")
++        if len(self.request_order) != len(self.q) or len(self.h) != len(self.q):
++            raise ValueError("request_order, q and h must have equal lengths")
++        if min(self.q, default=0) < 0 or min(self.h, default=0) < 0:
++            raise ValueError("query and history lengths must be non-negative")
++
++
++@dataclass(frozen=True, slots=True)
++class Plan:
++    layout: str
++    chunks_by_rank: tuple[tuple[Chunk, ...], ...]
++    rank_real_rows: tuple[int, ...] = field(init=False)
++    max_segment_len: int = field(init=False)
++
++    def __post_init__(self) -> None:
++        if not self.chunks_by_rank:
++            raise ValueError("a plan needs at least one rank")
++        rows = []
++        longest = 0
++        for chunks in self.chunks_by_rank:
++            total = 0
++            for _, _, length in chunks:
++                total += length
++                if length > longest:
++                    longest = length
++            rows.append(total)
++        object.__setattr__(self, "rank_real_rows", tuple(rows))
++        object.__setattr__(self, "max_segment_len", longest)
++
++    @property
++    def max_rows(self) -> int:
++        return max(self.rank_real_rows)
++
++    @property
++    def max_segments(self) -> int:
++        return max(map(len, self.chunks_by_rank))
++
++    @property
++    def padding_rows(self) -> int:
++        return len(self.rank_real_rows) * self.max_rows - sum(self.rank_real_rows)
++
++
++@dataclass(frozen=True, slots=True)
++class RankFeatures:
++    rows: int
++    segments: int
++    max_segment_len: int
++    scan_pairs: int
++    sparse_pairs: int
+diff --git a/vllm_ascend/worker/v2/model_runner.py b/vllm_ascend/worker/v2/model_runner.py
+index e0b5b1e4b820741bbaeca569f97003c0fe56a05d..3cee77c327e3755f46163398835fed084dad3167 100644
+--- a/vllm_ascend/worker/v2/model_runner.py
++++ b/vllm_ascend/worker/v2/model_runner.py
+@@ -595,6 +595,12 @@ class NPUModelRunner(GPUModelRunner):
+             if self.pcp_manager is not None:
+                 assert isinstance(self.pcp_manager, AscendPCPManager)
+                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
++                dynamic_cp_config = getattr(self.ascend_config, "dynamic_cp", None)
++                if dynamic_cp_config is not None and dynamic_cp_config.mode != "off":
++                    # Import only after real attention groups and cache buffers exist.
++                    from vllm_ascend.worker.v2.dynamic_cp.model_spec import create_dynamic_cp
++
++                    self.pcp_manager._dynamic_cp = create_dynamic_cp(self, self.pcp_manager)
+                 if isinstance(self.speculator, DraftModelSpeculator):
+                     self.pcp_manager.set_speculator(self.speculator)
+                 self.model_state.pcp_manager = self.pcp_manager
+@@ -887,6 +893,8 @@ class NPUModelRunner(GPUModelRunner):
+                 )
+                 forward_failed = False
+             finally:
++                if getattr(self, "pcp_manager", None) is not None:
++                    self.pcp_manager.clear_dispatch_plan(success=not forward_failed)
+                 if dummy_buffers is not None:
+                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
+                 finish_execution = getattr(self.model_state, "finish_execution", None)
+@@ -1050,7 +1058,10 @@ class NPUModelRunner(GPUModelRunner):
+                 drafts = batch_state.num_draft_tokens_np
+                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
+         if self.pcp_manager is not None:
+-            self.pcp_manager.set_dispatch_batch_req_state(batch_state)
++            self.pcp_manager.set_dispatch_batch_req_state(
++                batch_state,
++                allow_dynamic=not dummy_run and not getattr(self.model_state, "kvpp_is_dummy_run", False),
++            )
+         expert_offload.prepare_batch(self, batch_state)
+         return batch_state, uniform_token_count
+ 
+diff --git a/vllm_ascend/worker/v2/pcp_manager.py b/vllm_ascend/worker/v2/pcp_manager.py
+index d20a68cd44651be14a678e04b7617e01b1568277..e652f449ed23d50ccd595cc7338078e4be3fac09 100644
+--- a/vllm_ascend/worker/v2/pcp_manager.py
++++ b/vllm_ascend/worker/v2/pcp_manager.py
+@@ -42,6 +42,8 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
+ if TYPE_CHECKING:
+     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
+ 
++    from vllm_ascend.worker.v2.dynamic_cp.adapter import DynamicCP
++
+ 
+ @dataclass(frozen=True)
+ class AscendPCPAttentionContext:
+@@ -140,6 +142,7 @@ class AscendPCPManager(PCPManager):
+     # publishes this before graph dispatch; partition_batch later receives the
+     # same mask on AscendInputBatch and keeps the original request phase intact.
+     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
++    _dynamic_cp: "DynamicCP | None" = None
+ 
+     def __init__(
+         self,
+@@ -256,13 +259,20 @@ class AscendPCPManager(PCPManager):
+             decode_graph_eligible=decode_graph_eligible,
+         )
+ 
+-    def set_dispatch_batch_req_state(self, batch_state) -> None:
++    def set_dispatch_batch_req_state(self, batch_state, *, allow_dynamic: bool = True) -> None:
+         """Keep dispatch classification in the runner's final request order.
+ 
+         FlashMLA can reorder requests after PCP classification. Dispatch must
+         use the reordered mask, just like the subsequent batch partition.
+         """
+         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
++        if self._dynamic_cp is not None:
++            self._dynamic_cp.prepare(batch_state if allow_dynamic else None, self.pcp_world_size)
++
++    def clear_dispatch_plan(self, *, success: bool = False) -> None:
++        """Release an unconsumed plan on an early return or failed forward."""
++        if self._dynamic_cp is not None:
++            self._dynamic_cp.finish_step(success)
+ 
+     # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
+     # vLLM's PCPManager. Remove both overrides once all supported versions include it.
+@@ -280,6 +290,9 @@ class AscendPCPManager(PCPManager):
+     def _iter_rank_chunks(
+         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
+     ) -> Iterator[tuple[int, int, int]]:
++        if self._dynamic_cp is not None and self._dynamic_cp.pending is not None:
++            yield from self._dynamic_cp.pending.plan.chunks_by_rank[rank]
++            return
+         if self.dcp_world_size <= 1:
+             yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
+             return
+@@ -318,6 +331,8 @@ class AscendPCPManager(PCPManager):
+     ) -> int:
+         """Size dispatch from the same phase classification as partitioning."""
+         effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
++        if self._dynamic_cp is not None and self._dynamic_cp.pending is not None:
++            return self._dynamic_cp.validate_dispatch(num_scheduled_tokens, effective_is_prefilling)
+         return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
+ 
+     @staticmethod
+@@ -389,6 +404,22 @@ class AscendPCPManager(PCPManager):
+         self,
+         input_batch: AscendInputBatch,
+         batch_desc: BatchExecutionDescriptor,
++    ) -> AscendInputBatch:
++        """Commit the same layout that sized dispatch, including on failure paths."""
++        dynamic_cp = self._dynamic_cp
++        if dynamic_cp is None:
++            return self._partition_ascend_batch(input_batch, batch_desc)
++        success = False
++        try:
++            dynamic_cp.validate_partition(input_batch, batch_desc.num_tokens, batch_desc.cg_mode == CUDAGraphMode.NONE)
++            local = self._partition_ascend_batch(input_batch, batch_desc)
++            success = True
++            return local
++        finally:
++            dynamic_cp.finish_partition(success)
++
++    def _partition_ascend_batch(
++        self, input_batch: AscendInputBatch, batch_desc: BatchExecutionDescriptor
+     ) -> AscendInputBatch:
+         """Partition the batch and update Ascend-specific local metadata."""
+         prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)

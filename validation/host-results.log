@@ -1,0 +1,57 @@
+Running validation/host/check_config.py
+AscendConfig: typed dynamic_cp modes, validation, defaults passed
+Running validation/host/planner_host.py
+test_auto_uses_previous_layout_and_skips_uncovered_work (test_dynamic_cp.TestDynamicCP.test_auto_uses_previous_layout_and_skips_uncovered_work) ... ok
+test_capacity_is_mandatory_even_for_forced_layouts (test_dynamic_cp.TestDynamicCP.test_capacity_is_mandatory_even_for_forced_layouts) ... ok
+test_configuration_rejects_unsafe_input (test_dynamic_cp.TestDynamicCP.test_configuration_rejects_unsafe_input) ... ok
+test_device_samples_do_not_wait_or_publish_abandoned_work (test_dynamic_cp.TestDynamicCP.test_device_samples_do_not_wait_or_publish_abandoned_work) ... ok
+test_frozen_dispatch_rejects_reused_buffers (test_dynamic_cp.TestDynamicCP.test_frozen_dispatch_rejects_reused_buffers) ... ok
+test_net_saving_requires_coverage_and_strict_margin (test_dynamic_cp.TestDynamicCP.test_net_saving_requires_coverage_and_strict_margin) ... ok
+test_shadow_observes_but_never_commits_or_logs_request_ids (test_dynamic_cp.TestDynamicCP.test_shadow_observes_but_never_commits_or_logs_request_ids) ... ok
+test_shadow_reports_the_actual_rotated_comparison (test_dynamic_cp.TestDynamicCP.test_shadow_reports_the_actual_rotated_comparison) ... ok
+test_unsampled_decisions_keep_the_same_capacity_checks (test_dynamic_cp.TestDynamicCP.test_unsampled_decisions_keep_the_same_capacity_checks) ... ok
+test_verify_includes_empty_and_rejected_steps (test_dynamic_cp.TestDynamicCP.test_verify_includes_empty_and_rejected_steps) ... ok
+test_real_layer_topk_and_buffer_limits_are_part_of_runtime_identity (test_dynamic_cp.TestDynamicRuntime.test_real_layer_topk_and_buffer_limits_are_part_of_runtime_identity) ... ok
+test_runtime_exclusions (test_dynamic_cp.TestDynamicRuntime.test_runtime_exclusions) ... ok
+test_exclude_whole_bucket_on_guard_failure_or_insufficient_data (test_dynamic_cp_calibration.TestDynamicCPCalibration.test_exclude_whole_bucket_on_guard_failure_or_insufficient_data) ... ok
+test_paired_median_held_out_p90_and_strict_replay (test_dynamic_cp_calibration.TestDynamicCPCalibration.test_paired_median_held_out_p90_and_strict_replay) ... ok
+test_reject_mixed_or_invalid_pairs (test_dynamic_cp_calibration.TestDynamicCPCalibration.test_reject_mixed_or_invalid_pairs) ... ok
+test_reject_stale_or_unsafe_tables (test_dynamic_cp_calibration.TestDynamicCPCalibration.test_reject_stale_or_unsafe_tables) ... ok
+test_frozen_rows_and_empty_queries (test_dynamic_cp_layout.TestDynamicCPLayout.test_frozen_rows_and_empty_queries) ... ok
+test_invalid_segments_are_rejected (test_dynamic_cp_layout.TestDynamicCPLayout.test_invalid_segments_are_rejected) ... ok
+test_mixed_queries_cover_every_token_once (test_dynamic_cp_layout.TestDynamicCPLayout.test_mixed_queries_cover_every_token_once) ... ok
+test_rs_tiebreaks_and_request_order (test_dynamic_cp_layout.TestDynamicCPLayout.test_rs_tiebreaks_and_request_order) ... ok
+test_skewed_history_changes_indexer_cost (test_dynamic_cp_layout.TestDynamicCPLayout.test_skewed_history_changes_indexer_cost) ... ok
+test_tail_imbalance (test_dynamic_cp_layout.TestDynamicCPLayout.test_tail_imbalance) ... ok
+
+----------------------------------------------------------------------
+Ran 22 tests in 0.037s
+
+OK
+Running -m pytest -q --noconftest -p no:cacheprovider validation/host/manager_host.py
+....................................                                     [100%]
+36 passed in 3.73s
+Running -m unittest discover -s validation -v
+test_mismatches_are_rejected (test_service_replay.TestServiceReplay.test_mismatches_are_rejected) ... ok
+test_paired_runs (test_service_replay.TestServiceReplay.test_paired_runs) ... ok
+test_uncertainty_and_p90_guard (test_service_replay.TestServiceReplay.test_uncertainty_and_p90_guard) ... ok
+test_unfinished_requests_remain_visible (test_service_replay.TestServiceReplay.test_unfinished_requests_remain_visible) ... ok
+test_consecutive_choices_only (test_step_report.TestStepReport.test_consecutive_choices_only) ... ok
+test_group_isolation_and_failures (test_step_report.TestStepReport.test_group_isolation_and_failures) ... ok
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.020s
+
+OK
+Running validation/host/verify_layouts.py
+PASS: 3600 host mappings, 600 snapshots, PCP 2/4/8/16, native/rotate/RS, exact and padded widths.
+Running validation/host/group_cpu.py
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+Dynamic PCP disabled: unsupported or inconsistent PCP group
+PASS: eight CPU/Gloo ranks, forced RS and rotation with synthetic cache replicas, auto hit/miss with synthetic calibration, 8 restores, empty plans, divergent histories before and after dispatch, and an inconsistent group configuration.
