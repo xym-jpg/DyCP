@@ -48,6 +48,11 @@ from vllm_ascend.models.glm5next.kda import Glm5NextGDNHostMetadataBuilder
 from vllm_ascend.utils import vllm_version_is
 from vllm_ascend.worker.v2 import states as states_module
 from vllm_ascend.worker.v2.aclgraph_utils import ModelAclGraphManager
+from vllm_ascend.worker.v2.dynamic_cp.adapter import DynamicCP
+from vllm_ascend.worker.v2.dynamic_cp.config import DynamicCPConfig
+from vllm_ascend.worker.v2.dynamic_cp.layout import build_plan, native_peak
+from vllm_ascend.worker.v2.dynamic_cp.policy import Capacity
+from vllm_ascend.worker.v2.dynamic_cp.types import StepSnapshot
 from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffers
 from vllm_ascend.worker.v2.model_states.default import AscendModelState
 from vllm_ascend.worker.v2.pcp_manager import AscendPCPAttentionContext, AscendPCPManager
@@ -180,6 +185,167 @@ def _cpu_block_tables(slot_dtype=torch.int64, capacity=64):
     )
     block_tables.gather_block_tables = lambda idx, n: tuple(table[:n] for table in block_tables.input_block_tables)
     return block_tables
+
+
+def _dynamic_manager(rank, mode, tables, ep=False):
+    config = _make_pcp_config(CUDAGraphMode.NONE)
+    config.parallel_config = ParallelConfig(prefill_context_parallel_size=8, enable_expert_parallel=ep)
+    manager = _make_factory_pcp_manager(config, rank, batch_capacity=256, block_tables=tables)
+    manager._dynamic_cp = DynamicCP(
+        config=DynamicCPConfig(mode=mode),
+        capacity=Capacity(max_rows=54, max_segments=16, max_gather_rows=8 * 256, max_segment_len=54),
+        runtime_key="test",
+        top_k=2048,
+        rank=rank,
+    )
+    return manager
+
+
+def _dynamic_prefill(counts, history):
+    batch = _make_policy_batch(counts, [True] * len(counts))
+    batch.req_ids = [f"req-{i}" for i in range(batch.num_reqs)]
+    batch.positions += history - int(batch.num_computed_tokens_np[0])
+    batch.num_computed_tokens_np.fill(history)
+    batch.num_computed_prefill_tokens_np.fill(history)
+    batch.prefill_len_np.fill(96)
+    batch.seq_lens_np = history + batch.num_scheduled_tokens
+    batch.seq_lens_cpu_upper_bound = torch.from_numpy(batch.seq_lens_np)
+    batch.seq_lens.copy_(batch.seq_lens_cpu_upper_bound)
+    batch.is_padding.zero_()
+    batch.decode_graph_eligible = False
+    return batch
+
+
+def _dynamic_dispatch(manager, batch):
+    state = vllm_model_runner.BatchReqState(
+        req_ids=batch.req_ids,
+        num_scheduled_tokens=batch.num_scheduled_tokens,
+        num_tokens=batch.num_tokens,
+        num_draft_tokens_np=None,
+        idx_mapping_np=batch.idx_mapping_np,
+        prefill_len_np=batch.prefill_len_np,
+        num_computed_prefill_tokens_np=batch.num_computed_prefill_tokens_np,
+        is_prefilling_np=batch.is_prefilling_np,
+        has_prefill=True,
+        max_seq_len_np=None,
+        prefill_runs_as_decode_np=None,
+        decode_graph_eligible=False,
+    )
+    manager.set_dispatch_batch_req_state(manager.prepare_pcp_batch_req_state(state))
+    width = manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np)
+    return BatchExecutionDescriptor(CUDAGraphMode.NONE, width, None)
+
+
+@pytest.mark.parametrize("world", [2, 4, 8, 16])
+def test_dynamic_native_bound_matches_upstream_dispatch_and_chunks(world):
+    manager = AscendPCPManager(world, 0, torch.device("cpu"), shard_decode_requests=True)
+    rng = np.random.default_rng(124)
+    for q in (np.arange(4 * world + 1), *rng.integers(0, 4096, size=(12, 32))):
+        step = StepSnapshot(0, tuple(map(str, range(len(q)))), tuple(q), (0,) * len(q), world)
+        prefill = np.ones(len(q), dtype=np.bool_)
+        plan = build_plan(step, "native")
+        assert native_peak(step) == plan.max_rows == manager.get_num_tokens_for_dispatch(q, prefill)
+        for rank in range(world):
+            assert plan.chunks_by_rank[rank] == tuple(manager._iter_rank_chunks(rank, q, prefill))
+
+
+def test_dynamic_plan_does_not_leak_into_dummy_or_cancelled_dispatch():
+    manager = _dynamic_manager(0, "force_rs", _cpu_block_tables(capacity=256))
+    batch = _dynamic_prefill([18] * 8, 10)
+    for cancel in (False, True):
+        assert _dynamic_dispatch(manager, batch).num_tokens == 18
+        if cancel:
+            manager.clear_dispatch_plan()
+        else:
+            manager.set_dispatch_batch_req_state(batch, allow_dynamic=False)
+        assert manager.get_num_tokens_for_dispatch(batch.num_scheduled_tokens, batch.is_prefilling_np) == 32
+
+
+@pytest.mark.parametrize("mode,segments", [("force_rs", 1), ("force_rotate", 9)])
+@pytest.mark.parametrize("ep", [False, True])
+def test_dynamic_pcp_switch_preserves_slots_positions_and_sampling(mode, segments, ep):
+    tables = _cpu_block_tables(capacity=256)
+    managers = [_dynamic_manager(rank, mode, tables, ep) for rank in range(8)]
+    # req-0 continues across both layout transitions. The single-request steps
+    # use native PCP, including padding for ranks with a truncated tail.
+    for counts, history, width in (([34], 10, 6), ([18] * 8, 44, 18), ([34], 62, 6)):
+        batch = _dynamic_prefill(counts, history)
+        row = torch.repeat_interleave(batch.idx_mapping, torch.from_numpy(batch.num_scheduled_tokens))
+        slots = row * 128 + batch.positions
+        global_slots = torch.stack([slots, slots + 1024])
+
+        def compute_slots(idx_mapping, query_start_loc, positions, num_tokens, *, out, source_slots=global_slots):
+            return out[:, :num_tokens].copy_(source_slots)
+
+        tables.compute_slot_mappings = compute_slots
+        parts = []
+        with patch("vllm.v1.worker.gpu.pcp_manager.async_tensor_h2d", side_effect=_mock_async_copy_to_cpu):
+            for manager in managers:
+                desc = _dynamic_dispatch(manager, batch)
+                assert desc.num_tokens == width
+                local = manager.partition_batch(batch, desc)
+                assert manager._dynamic_cp.pending is None
+                assert local.num_tokens_after_padding == width
+                assert local.pcp.global_num_tokens == batch.num_tokens
+                assert local.has_prefill and local.is_prefilling_np.all()
+                starts = local.positions.numpy()[local.query_start_loc_np[:-1]]
+                np.testing.assert_array_equal(local.num_computed_tokens_np, starts)
+                np.testing.assert_array_equal(local.seq_lens_np, starts + local.num_scheduled_tokens)
+                if len(counts) == 8:
+                    assert local.num_reqs == segments
+                parts.append(local)
+        gathered = torch.cat([part.input_ids for part in parts])
+        positions = torch.cat([part.positions for part in parts])
+        # EP routes local tokens. Otherwise every rank sees the full MoE gather.
+        masks = [torch.arange(width) >= part.num_tokens for part in parts]
+        valid = ~torch.cat(masks)
+        for part, mask in zip(parts, masks, strict=True):
+            torch.testing.assert_close(part.is_padding, mask if ep else ~valid)
+        # Each input ID encodes its original global token index plus 100.
+        source = gathered[valid].long() - 100
+        torch.testing.assert_close(source.sort().values, torch.arange(batch.num_tokens))
+        torch.testing.assert_close(positions[valid], batch.positions[source])
+        expected = global_slots.new_full((2, 8 * width), -1)
+        expected[:, valid] = global_slots[:, source]
+        for manager, local in zip(managers, parts, strict=True):
+            torch.testing.assert_close(manager.prepare_slot_mappings(), expected)
+            context = manager.build_attention_context()
+            indexer = build_pcp_ordered_slot_mapping(global_slots[1], context, torch.empty_like(expected[1]))
+            torch.testing.assert_close(indexer, expected[1])
+            with patch("vllm.v1.worker.gpu.pcp_manager.get_pcp_group") as group:
+                group.return_value.all_gather.return_value = gathered
+                restored, _, sampling_batch = manager.restore_for_sampling(local.input_ids, None)
+            torch.testing.assert_close(restored, batch.input_ids)
+            assert sampling_batch is batch
+
+
+@pytest.mark.parametrize("mismatch", ["order", "history", "width", "count", "slots", "phase", "offsets", "graph"])
+def test_dynamic_pcp_rejects_committed_mismatch_and_clears_plan(mismatch):
+    manager = _dynamic_manager(0, "force_rs", _cpu_block_tables(capacity=256))
+    batch = _dynamic_prefill([18] * 8, 10)
+    desc = _dynamic_dispatch(manager, batch)
+    assert desc.num_tokens == 18
+    if mismatch == "order":
+        batch.req_ids.reverse()
+    elif mismatch == "history":
+        batch.num_computed_tokens_np[0] += 1
+    elif mismatch == "count":
+        batch.num_reqs -= 1
+    elif mismatch == "slots":
+        batch.idx_mapping_np[0] += 1
+    elif mismatch == "phase":
+        batch.is_prefilling_np = batch.is_prefilling_np[:0]
+    elif mismatch == "offsets":
+        batch.query_start_loc_np[1] += 1
+    elif mismatch == "graph":
+        desc = replace(desc, cg_mode=CUDAGraphMode.PIECEWISE)
+    else:
+        desc = replace(desc, num_tokens=17)
+    with pytest.raises(RuntimeError):
+        manager.partition_batch(batch, desc)
+    assert manager._dynamic_cp.pending is None
+    next_batch = _dynamic_prefill([18] * 8, 10)
+    assert manager.get_num_tokens_for_dispatch(next_batch.num_scheduled_tokens, next_batch.is_prefilling_np) == 32
 
 
 @pytest.mark.parametrize("dcp_size", [1, 2])

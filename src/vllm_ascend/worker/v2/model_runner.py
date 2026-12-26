@@ -595,6 +595,12 @@ class NPUModelRunner(GPUModelRunner):
             if self.pcp_manager is not None:
                 assert isinstance(self.pcp_manager, AscendPCPManager)
                 self.pcp_manager.set_runner_state(self.vllm_config, kv_cache_config, self.input_buffers)
+                dynamic_cp_config = getattr(self.ascend_config, "dynamic_cp", None)
+                if dynamic_cp_config is not None and dynamic_cp_config.mode != "off":
+                    # Import only after real attention groups and cache buffers exist.
+                    from vllm_ascend.worker.v2.dynamic_cp.model_spec import create_dynamic_cp
+
+                    self.pcp_manager._dynamic_cp = create_dynamic_cp(self, self.pcp_manager)
                 if isinstance(self.speculator, DraftModelSpeculator):
                     self.pcp_manager.set_speculator(self.speculator)
                 self.model_state.pcp_manager = self.pcp_manager
@@ -887,6 +893,8 @@ class NPUModelRunner(GPUModelRunner):
                 )
                 forward_failed = False
             finally:
+                if getattr(self, "pcp_manager", None) is not None:
+                    self.pcp_manager.clear_dispatch_plan(success=not forward_failed)
                 if dummy_buffers is not None:
                     dummy_buffers.dummy_batch_shape = previous_dummy_shape
                 finish_execution = getattr(self.model_state, "finish_execution", None)
@@ -1050,7 +1058,10 @@ class NPUModelRunner(GPUModelRunner):
                 drafts = batch_state.num_draft_tokens_np
                 manager._batch_budget = (drafts, batch_state.num_scheduled_tokens - drafts, budget)
         if self.pcp_manager is not None:
-            self.pcp_manager.set_dispatch_batch_req_state(batch_state)
+            self.pcp_manager.set_dispatch_batch_req_state(
+                batch_state,
+                allow_dynamic=not dummy_run and not getattr(self.model_state, "kvpp_is_dummy_run", False),
+            )
         expert_offload.prepare_batch(self, batch_state)
         return batch_state, uniform_token_count
 

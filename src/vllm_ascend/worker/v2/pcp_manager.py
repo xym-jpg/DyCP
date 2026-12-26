@@ -42,6 +42,8 @@ from vllm_ascend.worker.v2.input_batch import AscendInputBatch, AscendInputBuffe
 if TYPE_CHECKING:
     from vllm.v1.worker.gpu.spec_decode.speculator import DraftModelSpeculator
 
+    from vllm_ascend.worker.v2.dynamic_cp.adapter import DynamicCP
+
 
 @dataclass(frozen=True)
 class AscendPCPAttentionContext:
@@ -140,6 +142,7 @@ class AscendPCPManager(PCPManager):
     # publishes this before graph dispatch; partition_batch later receives the
     # same mask on AscendInputBatch and keeps the original request phase intact.
     _dispatch_prefill_runs_as_decode_np: np.ndarray | None = None
+    _dynamic_cp: "DynamicCP | None" = None
 
     def __init__(
         self,
@@ -256,13 +259,20 @@ class AscendPCPManager(PCPManager):
             decode_graph_eligible=decode_graph_eligible,
         )
 
-    def set_dispatch_batch_req_state(self, batch_state) -> None:
+    def set_dispatch_batch_req_state(self, batch_state, *, allow_dynamic: bool = True) -> None:
         """Keep dispatch classification in the runner's final request order.
 
         FlashMLA can reorder requests after PCP classification. Dispatch must
         use the reordered mask, just like the subsequent batch partition.
         """
         self._dispatch_prefill_runs_as_decode_np = getattr(batch_state, "prefill_runs_as_decode_np", None)
+        if self._dynamic_cp is not None:
+            self._dynamic_cp.prepare(batch_state if allow_dynamic else None, self.pcp_world_size)
+
+    def clear_dispatch_plan(self, *, success: bool = False) -> None:
+        """Release an unconsumed plan on an early return or failed forward."""
+        if self._dynamic_cp is not None:
+            self._dynamic_cp.finish_step(success)
 
     # TODO: Move PCP+DCP short-prefill replication and tail balancing into upstream
     # vLLM's PCPManager. Remove both overrides once all supported versions include it.
@@ -280,6 +290,9 @@ class AscendPCPManager(PCPManager):
     def _iter_rank_chunks(
         self, rank: int, num_scheduled_tokens: np.ndarray, is_prefilling: np.ndarray
     ) -> Iterator[tuple[int, int, int]]:
+        if self._dynamic_cp is not None and self._dynamic_cp.pending is not None:
+            yield from self._dynamic_cp.pending.plan.chunks_by_rank[rank]
+            return
         if self.dcp_world_size <= 1:
             yield from super()._iter_rank_chunks(rank, num_scheduled_tokens, is_prefilling)
             return
@@ -318,6 +331,8 @@ class AscendPCPManager(PCPManager):
     ) -> int:
         """Size dispatch from the same phase classification as partitioning."""
         effective_is_prefilling = apply_prefill_as_decode_mask(is_prefilling, self._dispatch_prefill_runs_as_decode_np)
+        if self._dynamic_cp is not None and self._dynamic_cp.pending is not None:
+            return self._dynamic_cp.validate_dispatch(num_scheduled_tokens, effective_is_prefilling)
         return super().get_num_tokens_for_dispatch(num_scheduled_tokens, effective_is_prefilling)
 
     @staticmethod
@@ -389,6 +404,22 @@ class AscendPCPManager(PCPManager):
         self,
         input_batch: AscendInputBatch,
         batch_desc: BatchExecutionDescriptor,
+    ) -> AscendInputBatch:
+        """Commit the same layout that sized dispatch, including on failure paths."""
+        dynamic_cp = self._dynamic_cp
+        if dynamic_cp is None:
+            return self._partition_ascend_batch(input_batch, batch_desc)
+        success = False
+        try:
+            dynamic_cp.validate_partition(input_batch, batch_desc.num_tokens, batch_desc.cg_mode == CUDAGraphMode.NONE)
+            local = self._partition_ascend_batch(input_batch, batch_desc)
+            success = True
+            return local
+        finally:
+            dynamic_cp.finish_partition(success)
+
+    def _partition_ascend_batch(
+        self, input_batch: AscendInputBatch, batch_desc: BatchExecutionDescriptor
     ) -> AscendInputBatch:
         """Partition the batch and update Ascend-specific local metadata."""
         prefill_runs_as_decode = getattr(input_batch, "prefill_runs_as_decode_np", None)

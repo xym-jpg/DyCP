@@ -35,6 +35,7 @@ The following table lists additional configuration options available in vLLM Asc
 
 | Name                                | Type | Default | Description                                                                                               |
 |-------------------------------------|------|---------|-----------------------------------------------------------------------------------------------------------|
+| `dynamic_cp` | dict | `{}` (disabled) | Experimental MRV2 sparse prefill layouts. See [Dynamic PCP for sparse prefill](#dynamic-pcp-for-sparse-prefill). |
 | `xlite_graph_config`                | dict | `{}`    | Configuration options for Xlite graph mode                                                                |
 | `finegrained_tp_config`             | dict | `{}`    | Configuration options for fine-grained tensor parallelism. See [Fine-Grained Tensor Parallelism](../feature_guide/Fine_grained_TP.md). |
 | `ascend_compilation_config`         | dict | `{}`    | Configuration options for Ascend compilation                                                              |
@@ -493,6 +494,98 @@ An example of additional configuration is as follows:
     "refresh": False
 }
 ```
+
+### Dynamic PCP for sparse prefill
+
+Set `dynamic_cp` in `--additional-config` to experiment with query placement in the MRV2 runner.
+Use an existing, working single-node Ascend 950 SFA deployment, with PCP 8, DP/TP/PP/DCP 1,
+eager execution and the same expert-parallel settings as the baseline. For example, add
+the following option to the baseline command, merging with any existing additional configuration.
+
+```bash
+--additional-config '{"dynamic_cp":{"mode":"shadow","sample_every_steps":1}}'
+```
+
+The scheduler still allocates one global token budget. Every eligible step uses one layout.
+Native PCP assigns mirrored query chunks to each rank. Rotation moves each request's chunk pairs
+to different physical ranks. Request sharding (RS) assigns the entire scheduled query of each
+request to one rank for this step. All three paths keep the existing synchronization of main KV,
+Indexer keys and scales, O projection, MoE routing, and restoration before sampling.
+
+| Key | Type | Default | Values and effect |
+| --- | --- | --- | --- |
+| `mode` | string | `off` | `off` disables planning. `shadow` observes candidates while executing native PCP. `force_native`, `force_rotate` and `force_rs` are experiment controls. `auto` uses a calibrated comparison. |
+| `pcp_layout` | string | `native` | `native` or `rotate` as the baseline against RS in shadow and auto. A rotated baseline needs its own calibration. |
+| `rs_sync` | string | `existing` | Only `existing` is supported. All new KV is synchronized in the current forward. |
+| `policy` | string | `paired_delta` | Only `paired_delta` is supported. |
+| `profile_path` | string or null | `null` | Path to the same read-only JSON profile on all ranks. Loaded at KV initialization with no extra benchmark. |
+| `max_rank_rows` | positive integer or null | `null` | Optional tighter cap on the number of query rows per rank. |
+| `verify_plan` | bool | `false` | Check CPU group agreement for each plan and validate committed shapes across ranks. Intended for debugging. |
+| `sample_every_steps` | positive integer | `32` | Rank 0 logs one anonymized record per interval of eligible steps. |
+| `sample_device_time` | bool | `false` | Also record nonblocking rank-zero stream timings on sampled steps. |
+| `min_saving_ratio` | float | `0.03` | Minimum fraction of whole-step time saved, in [0, 1). Equality keeps the PCP baseline. |
+| `exploration_rate` | float | `0.0` | Only zero is supported. No random exploration is performed. |
+| `ema_alpha` | float | `0.05` | Weight in (0, 1] for smoothed host planning time and optional per-bucket, per-layout stream time. Neither timing selects a layout. |
+
+Use `mode=off` at restart to return to the original path. Mixed batches, decode, one-token rows,
+dummy/profile runs, unsupported backends, graph execution, speculative decoding, KV transfer,
+KVPP, cross-layer KV sharing, sparse KV offload and prompt embeddings retain native behavior.
+The underlying PCP deployment must already support its configuration.
+Force modes respect capacity limits. A rank cannot exceed the native
+peak, the local profile size or the available buffers. Empty RS ranks are disallowed. Rotation
+requires a smaller peak with no increase in peak segment count or estimated scan load.
+Check the logged `choice` and `reason` before labeling a benchmark.
+
+Keep the configuration identical on all workers. During initialization, participating ranks compare
+the runtime, configuration and profile digests on their existing CPU group. Any disagreement disables
+dynamic planning. With `verify_plan` enabled, they also check the plan before dispatch and validate
+the selected shape before partition. This adds host collectives, so disable it for timing runs.
+
+Each `dynamic_cp` sample describes the planned execution, including the previous layout, ordered
+query and history lengths, per-rank segments and padding, and the reason for the decision.
+In shadow mode, `choice` stays native. A covered, feasible pair also reports `would_choose`.
+The optional `dynamic_cp_timing` record measures the current stream from the end of planning
+through the return of the model runner. Match it by `runtime_key` and `step_id` within one run.
+It can include host gaps and excludes sampling after the forward. The runner polls completed
+events without waiting and may drop samples if four intervals are outstanding or the process exits.
+Use these timings to investigate drift. Calibration requires independent whole-step measurements.
+
+#### Calibrate automatic selection
+
+1. Collect `dynamic_cp` log records in shadow mode. Replay the same ordered `q` and `h` arrays
+   in an isolated instance. The exact-shape `bucket` also identifies the previous layout.
+   The `runtime_key` covers the actual SFA and Indexer paths, cache formats, device, software,
+   parallel settings, allocator version and capacities. Keep independent profiles for PR and DT.
+2. Measure the PCP baseline and RS in alternating order from independently restored equivalent
+   cache snapshots, with the same preceding layout. Include switching overhead in both timings.
+   Use integer microseconds for the entire step. Do not pair runs that fell back to another layout.
+   Shadow records contain CPU planning times and cannot provide the two measurements.
+3. Write one JSON object per pair in `pairs.jsonl`. Replace the illustrative values below with
+   measurements. Use the exact runtime and bucket strings from the log. The `native_us` field
+   measures the configured baseline, including when `pcp_layout` is `rotate`. Set the guard only
+   after a service replay confirms the P90 TTFT constraint for the intended workload.
+
+```json
+{"runtime_key":"<runtime_key>","pcp_layout":"native","bucket":"<bucket>","native_us":1000,"rs_us":930,"split":"train","p90_guard_passed":true}
+```
+
+Each bucket needs at least five `train` pairs and ten independent `validation` pairs.
+Any failed guard excludes the bucket. Run from the repository root with a new output filename.
+
+```bash
+python -I vllm_ascend/worker/v2/dynamic_cp/calibration.py pairs.jsonl profile.json
+```
+
+The tool reports validation losses and forgone gains for thresholds of 0%, 1% and 3%.
+Restart with `{"dynamic_cp":{"mode":"auto","profile_path":"/absolute/path/profile.json"}}`.
+RS must save more than the configured fraction of the baseline median after subtracting
+the held-out P90 absolute error from the paired median saving. Missing, incompatible or
+uncovered data falls back to native PCP. Rebuild the table on drift or software changes.
+
+Before deployment, compare the same arrival trace at fixed card count and cache state
+against native PCP, rotation and forced RS. Validate layer KV, Indexer K/scale, logits and
+sample ownership through both layout transitions. Report completed QPS and service P90 TTFT
+together with failures and timeouts. The offline replay measures step selection only.
 
 ### KV pipeline parallelism (KVPP)
 
