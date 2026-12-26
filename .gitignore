@@ -1,0 +1,15 @@
+# Separate upstream checkouts used for testing and deployment
+/vllm/
+/vllm-ascend/
+
+# Local builds, test caches and distribution bundles
+/.checks/
+/*.zip
+__pycache__/
+*.py[cod]
+.venv/
+.mypy_cache/
+.pytest_cache/
+.ruff_cache/
+*.log
+!validation/host-results.log
